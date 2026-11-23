@@ -2,16 +2,40 @@
 
 namespace Tarantool\Nosql\Schema;
 
+use Illuminate\Database\Connection;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Database\Schema\Grammars\Grammar as BaseGrammar;
 use Illuminate\Support\Fluent;
 
 class Grammar extends BaseGrammar
 {
+    public function __construct(Connection $connection)
+    {
+        parent::__construct($connection);
+    }
+
     protected function spaceName(Blueprint $blueprint): string
     {
-        $database = config('database.connections.tarantool.database', '');
+        if (method_exists($blueprint, 'getSpaceName')) {
+            return $blueprint->getSpaceName();
+        }
+
         $table = $blueprint->getTable();
+        $database = '';
+
+        try {
+            $database = $blueprint->getConnection()->getConfig('database') ?? '';
+        } catch (\Throwable $e) {
+            $database = '';
+        }
+
+        if (! $database) {
+            try {
+                $database = config('database.connections.tarantool.database', '');
+            } catch (\Throwable $e) {
+                $database = '';
+            }
+        }
 
         if ($database && ! str_starts_with($table, $database . '_')) {
             return $database . '_' . $table;
@@ -22,32 +46,41 @@ class Grammar extends BaseGrammar
 
     protected function typeFor(Fluent $column): string
     {
+        $type = $column->get('type');
+
+        $tarantoolTypes = ['unsigned', 'string', 'integer', 'number', 'double', 'decimal', 'boolean', 'uuid', 'array', 'map', 'scalar', 'datetime', 'varbinary'];
+        if (in_array($type, $tarantoolTypes, true)) {
+            return $type;
+        }
+
         if ($column->get('unsigned')) {
             return 'unsigned';
         }
 
-        return match ($column->get('type')) {
-            'string', 'char', 'text' => 'string',
-            'integer', 'bigInteger', 'smallInteger', 'mediumInteger', 'tinyInteger' => 'integer',
-            'unsignedInteger', 'unsignedBigInteger' => 'unsigned',
+        return match ($type) {
+            'string', 'char', 'text', 'mediumText', 'longText' => 'string',
+            'integer', 'bigInteger', 'smallInteger', 'mediumInteger', 'tinyInteger', 'increments', 'bigIncrements', 'smallIncrements', 'tinyIncrements', 'mediumIncrements' => 'integer',
+            'unsignedInteger', 'unsignedBigInteger', 'unsignedSmallInteger', 'unsignedTinyInteger', 'unsignedMediumInteger' => 'unsigned',
             'boolean' => 'boolean',
-            'dateTime', 'date', 'timestamp' => 'datetime',
-            'decimal', 'double', 'float' => 'number',
+            'dateTime', 'dateTimeTz', 'timestamp', 'timestampTz' => 'datetime',
+            'date' => 'string',
+            'decimal' => 'decimal',
+            'double', 'float' => 'double',
+            'json', 'jsonb', 'map' => 'map',
+            'array' => 'array',
+            'uuid' => 'uuid',
+            'binary', 'varbinary' => 'varbinary',
+            'scalar' => 'scalar',
+            'number', 'tarantoolNumber' => 'number',
             default => 'string',
         };
     }
-
 
     public function compileIndex(Blueprint $blueprint, Fluent $command): string
     {
         $space = $this->spaceName($blueprint);
         $columns = $blueprint->getColumns();
-
         $indexColumns = (array) $command->columns;
-
-        // Single column -> index name must be the column name for Builder::where('email')
-        // Composite -> keep Laravel's generated name
-        // Explicit custom name like $table->index('email', 'my_idx') -> keep it
         $indexName = $command->index;
         $autoName = $blueprint->getTable() . '_' . implode('_', $indexColumns) . '_index';
         $autoUniqueName = $blueprint->getTable() . '_' . implode('_', $indexColumns) . '_unique';
@@ -79,7 +112,6 @@ class Grammar extends BaseGrammar
     {
         $space = $this->spaceName($blueprint);
         $columns = $blueprint->getColumns();
-        // add this one line
         $engine = $blueprint->engine ?? 'memtx';
 
         $format = [];
@@ -96,7 +128,6 @@ class Grammar extends BaseGrammar
             "box.space['{$space}']:format({" . implode(',', $format) . "})",
         ];
 
-        // id() sets autoIncrement, not a primary command, so treat it as primary
         $primaryCols = collect($columns)
             ->filter(fn ($c) => $c->get('primary') || $c->get('autoIncrement') || $c->get('auto_increment') || ($c->get('name') === 'id' && str_contains($this->typeFor($c), 'unsigned')))
             ->values();
@@ -110,7 +141,6 @@ class Grammar extends BaseGrammar
 
             $hasSequence = $primaryCols->contains(fn ($c) => $c->get('autoIncrement') || $c->get('auto_increment') || $c->get('name') === 'id');
 
-            // drop old primary so a re-run of the same space name actually gets the sequence
             $lua[] = "if box.space['{$space}'].index.primary ~= nil then box.space['{$space}'].index.primary:drop() end";
 
             if ($hasSequence) {
@@ -175,6 +205,4 @@ class Grammar extends BaseGrammar
 
         return "local f = box.space['{$space}']:format(); for _, c in ipairs({" . implode(',', $adds) . "}) do table.insert(f, c) end; box.space['{$space}']:format(f)";
     }
-
-    
 }

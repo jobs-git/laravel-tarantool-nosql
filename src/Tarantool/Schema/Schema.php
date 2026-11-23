@@ -3,41 +3,98 @@
 namespace Tarantool\Nosql\Schema;
 
 use Closure;
+use Illuminate\Database\DatabaseManager;
 
 class Schema
 {
-    public static function create(string $table, Closure $callback): void
+    public static function connection($name = null)
     {
-        // Get the database name/namespace from  configuration
-        $database = config('database.connections.tarantool.database', '');
-        
-        // If a database is configured, qualify it with a _ (e.g. "mydb_data")
-        // Otherwise, fall back to just the table name
-        $spaceName = $database ? "{$database}_{$table}" : $table;
+        $connection = static::resolveConnection($name ?? 'tarantool');
 
-        $blueprint = new Blueprint($spaceName);
-        $callback($blueprint);
-        $blueprint->executeCreation();
+        return $connection->getSchemaBuilder();
     }
 
-    public static function drop(string $table): void
+    protected static function resolveConnection($name)
     {
-        $database = config('database.connections.tarantool.database', '');
-        $spaceName = $database ? "{$database}_{$table}" : $table;
+        try {
+            $c = app("tarantool.connection.{$name}");
 
-        // Safely check using array bracket notation to prevent nil indexing errors
-        $lua = sprintf("
-            local space = box.space['%s']
-            if space ~= nil then
-                space:drop()
-            end
-        ", $spaceName);
+            if ($c instanceof \Tarantool\Nosql\Connection) {
+                return $c;
+            }
+        } catch (\Error $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+        }
 
-        app('tarantool.connection.tarantool')->evaluate($lua);
+        try {
+            $db = app('db');
+
+            if ($db instanceof DatabaseManager) {
+                $conn = $db->connection($name);
+
+                if ($conn instanceof \Tarantool\Nosql\Connection) {
+                    return $conn;
+                }
+            }
+        } catch (\Error $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+        }
+
+        try {
+            $c = app('db.connection');
+
+            if ($c instanceof \Tarantool\Nosql\Connection) {
+                return $c;
+            }
+        } catch (\Error $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+        }
+
+        throw new \RuntimeException(
+            "Tarantool connection '{$name}' not found. Bind it as tarantool.connection.{$name} or via the DB manager."
+        );
     }
 
-    public static function dropIfExists(string $table): void
+    protected static function builder()
     {
-        static::drop($table);
+        return static::connection('tarantool');
+    }
+
+    public static function create($table, Closure $callback)
+    {
+        return static::builder()->create($table, $callback);
+    }
+
+    public static function drop($table)
+    {
+        return static::builder()->drop($table);
+    }
+
+    public static function dropIfExists($table)
+    {
+        return static::builder()->dropIfExists($table);
+    }
+
+    public static function hasTable($table)
+    {
+        return static::builder()->hasTable($table);
+    }
+
+    public static function hasColumn($table, $column)
+    {
+        return static::builder()->hasColumn($table, $column);
+    }
+
+    public static function table($table, Closure $callback)
+    {
+        return static::builder()->table($table, $callback);
+    }
+
+    public static function __callStatic($method, $args)
+    {
+        return static::builder()->$method(...$args);
     }
 }

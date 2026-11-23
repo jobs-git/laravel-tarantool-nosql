@@ -3,12 +3,12 @@
 namespace Tarantool\Nosql;
 
 use Illuminate\Database\Connection as BaseConnection;
-use Illuminate\Database\Schema\Builder as SchemaBuilder; // NEW
 use Tarantool\Client\Client;
 use Tarantool\Client\Packer\PurePacker;
 use Tarantool\Nosql\Query\Builder;
-use Tarantool\Nosql\Query\Processor; // NEW, simple name, no subfolder
-use Tarantool\Nosql\Schema\Grammar; // NEW, simple name, no subfolder
+use Tarantool\Nosql\Query\Processor;
+use Tarantool\Nosql\Schema\Builder as SchemaBuilder;
+use Tarantool\Nosql\Schema\Grammar;
 use Tarantool\Nosql\Support\DateTimeExtension;
 
 class Connection extends BaseConnection
@@ -20,6 +20,7 @@ class Connection extends BaseConnection
         parent::__construct(null, $name, '', $config);
 
         $this->useDefaultSchemaGrammar();
+        $this->useDefaultPostProcessor();
 
         $uri = "tcp://" . ($config['host'] ?? '127.0.0.1') . ":" . ($config['port'] ?? 3301);
 
@@ -59,8 +60,6 @@ class Connection extends BaseConnection
         return new Builder($this, $spaceName, $primaryKey, $schema);
     }
 
-    // NEW, only these are added for Laravel Schema to work
-
     public function getSchemaBuilder()
     {
         return new SchemaBuilder($this);
@@ -76,9 +75,14 @@ class Connection extends BaseConnection
         return $this->schemaGrammar;
     }
 
-    public function getPostProcessor()
+    public function getDefaultPostProcessor()
     {
         return new Processor();
+    }
+
+    public function getPostProcessor()
+    {
+        return $this->postProcessor ?? new Processor();
     }
 
     public function statement($query, $bindings = [])
