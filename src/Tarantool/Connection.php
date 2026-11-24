@@ -10,6 +10,7 @@ use Tarantool\Nosql\Query\Processor;
 use Tarantool\Nosql\Schema\Builder as SchemaBuilder;
 use Tarantool\Nosql\Schema\Grammar;
 use Tarantool\Nosql\Support\DateTimeExtension;
+use Tarantool\Nosql\Support\DecimalExtension;
 
 class Connection extends BaseConnection
 {
@@ -24,7 +25,7 @@ class Connection extends BaseConnection
 
         $uri = "tcp://" . ($config['host'] ?? '127.0.0.1') . ":" . ($config['port'] ?? 3301);
 
-        $packer = PurePacker::fromExtensions(new DateTimeExtension());
+        $packer = PurePacker::fromExtensions(new DateTimeExtension(), new DecimalExtension());
 
         $this->client = Client::fromOptions([
             'uri'      => $uri,

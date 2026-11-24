@@ -47,6 +47,13 @@ use Tarantool\Nosql\ReadOnlyRecord;
  * // For those 4: fetch all with filter iterator, array_reverse() in PHP, return all.
  * // Slicing those 4 with limit()/offset() is unsupported and throws, because offset would skip from the wrong end.
  * // Use a procedure if you need those 4 with limit/offset.
+ *
+ * // Casts - Model $casts drive conversion, no format guessing.
+ * // protected $casts = ['amount' => 'decimal:2', 'created_at' => 'datetime', 'is_active' => 'boolean'];
+ * // decimal: int/float/string/any Decimal object -> Support\Decimal on write, string on read.
+ * // datetime: string/DateTime -> DateTimeImmutable on write, DateTimeImmutable on read. Int throws, never timestamp.
+ * // datetime works with and without cast for DateTime objects like Carbon, cast is prioritized for string and int.
+ * // No cast: value passes through, Tarantool errors if type is wrong. No space format read.
  */
 
 class Builder
@@ -66,6 +73,9 @@ class Builder
     protected string $orderDirection = 'asc';
     protected static array $procedureSignatureCache = [];
 
+    /** @var array<string,string> column => cast, e.g. ['amount' => 'decimal:2', 'created_at' => 'datetime'] */
+    protected array $casts = [];
+
     public function __construct(
         Connection $connection,
         string $table,
@@ -76,6 +86,459 @@ class Builder
         $this->table = $table;
         $this->primaryKey = $primaryKey;
         $this->schema = $schema;
+    }
+
+    public function withCasts(array $casts): static
+    {
+        $this->casts = $casts;
+        return $this;
+    }
+
+    public function getCasts(): array
+    {
+        return $this->casts;
+    }
+
+    // --- Cast helpers ---
+
+    protected function getCastType(string $column): ?string
+    {
+        if (! isset($this->casts[$column])) {
+            return null;
+        }
+        $cast = trim((string) $this->casts[$column]);
+        $pos = strpos($cast, ':');
+        if ($pos !== false) {
+            $cast = substr($cast, 0, $pos);
+        }
+        return strtolower($cast);
+    }
+
+    protected function getCastParams(string $column): ?string
+    {
+        if (! isset($this->casts[$column])) {
+            return null;
+        }
+        $cast = (string) $this->casts[$column];
+        $pos = strpos($cast, ':');
+        if ($pos === false) {
+            return null;
+        }
+        return substr($cast, $pos + 1);
+    }
+
+    protected function isDecimalCast(string $column): bool
+    {
+        return $this->getCastType($column) === 'decimal';
+    }
+
+    protected function decimalCastScale(string $column): ?int
+    {
+        if (! $this->isDecimalCast($column)) {
+            return null;
+        }
+        $params = $this->getCastParams($column);
+        if ($params === null || $params === '' || ! is_numeric($params)) {
+            return null;
+        }
+        return (int) $params;
+    }
+
+    protected function isDateTimeCast(string $column): bool
+    {
+        return in_array($this->getCastType($column), ['datetime', 'immutable_datetime', 'timestamp', 'custom_datetime', 'date', 'immutable_date', 'custom_date'], true);
+    }
+
+    protected function isDateCast(string $column): bool
+    {
+        return in_array($this->getCastType($column), ['date', 'immutable_date', 'custom_date'], true);
+    }
+
+    protected function isArrayCast(string $column): bool
+    {
+        return in_array($this->getCastType($column), ['array', 'json', 'object', 'collection'], true);
+    }
+
+    protected function isIntCast(string $column): bool
+    {
+        return in_array($this->getCastType($column), ['int', 'integer'], true);
+    }
+
+    protected function isFloatCast(string $column): bool
+    {
+        return in_array($this->getCastType($column), ['float', 'double', 'real'], true);
+    }
+
+    protected function isBoolCast(string $column): bool
+    {
+        return in_array($this->getCastType($column), ['bool', 'boolean'], true);
+    }
+
+    protected function isStringCast(string $column): bool
+    {
+        return $this->getCastType($column) === 'string';
+    }
+
+    protected function isDecimalObject(mixed $value): bool
+    {
+        if (! is_object($value)) {
+            return false;
+        }
+        if ($value instanceof \Tarantool\Nosql\Support\Decimal) {
+            return true;
+        }
+        // No import of 3rd party Decimal. Class name contains "decimal" + __toString / toString.
+        $class = strtolower(get_class($value));
+        if (! str_contains($class, 'decimal')) {
+            return false;
+        }
+        return method_exists($value, '__toString') || method_exists($value, 'toString');
+    }
+
+    protected function decimalObjectToString(object $value): ?string
+    {
+        if (method_exists($value, '__toString')) {
+            return (string) $value;
+        }
+        if (method_exists($value, 'toString')) {
+            $s = $value->toString();
+            return is_string($s) ? $s : (string) $s;
+        }
+        return null;
+    }
+
+    protected function isDateTimeString(string $value): bool
+    {
+        $s = trim($value);
+        if ($s === '') {
+            return false;
+        }
+        if (! preg_match('/^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/', $s)) {
+            return false;
+        }
+        try {
+            new \DateTimeImmutable($s);
+            return true;
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    protected function toDecimalValue(mixed $value): mixed
+    {
+        if ($value === null) {
+            return null;
+        }
+        if ($value instanceof \Tarantool\Nosql\Support\Decimal) {
+            return $value;
+        }
+        if ($this->isDecimalObject($value)) {
+            $s = $this->decimalObjectToString($value);
+            if ($s === null) {
+                return $value;
+            }
+            return new \Tarantool\Nosql\Support\Decimal($s);
+        }
+        return new \Tarantool\Nosql\Support\Decimal((string) $value);
+    }
+
+    protected function toDateTimeValue(mixed $value, bool $isDate = false): mixed
+    {
+        if ($value === null) {
+            return null;
+        }
+        if ($value instanceof \DateTimeImmutable) {
+            $dt = $value;
+        } elseif ($value instanceof \DateTimeInterface) {
+            $dt = new \DateTimeImmutable($value->format('Y-m-d H:i:s.u'), $value->getTimezone() ?: null);
+        } elseif (is_int($value) || is_float($value)) {
+            throw new \InvalidArgumentException(
+                "Datetime expects string 'Y-m-d H:i:s' or DateTime, got int/float '{$value}'. Int timestamps are not allowed."
+            );
+        } else {
+            $s = trim((string) $value);
+            if ($s === '' || strtolower($s) === 'null') {
+                return null;
+            }
+            if (! $this->isDateTimeString($s)) {
+                throw new \InvalidArgumentException(
+                    "Datetime expects string 'Y-m-d H:i:s' or DateTime, got string '{$s}'."
+                );
+            }
+            $dt = new \DateTimeImmutable($s);
+        }
+        if ($isDate) {
+            $dt = $dt->setTime(0, 0, 0, 0);
+        }
+        return $dt;
+    }
+
+    protected function normalizeValueForWrite(string $column, mixed $value): mixed
+    {
+        if ($value === null) {
+            return null;
+        }
+
+        // Decimal object passes through even without a cast.
+        // Lets Import pass Support\Decimal directly, and lets a caller pass
+        // a 3rd party Decimal object without the package importing it.
+        if ($value instanceof \Tarantool\Nosql\Support\Decimal) {
+            if ($this->isFloatCast($column)) {
+                return (float) (string) $value;
+            }
+            if ($this->isIntCast($column)) {
+                return (int) (string) $value;
+            }
+            if ($this->isStringCast($column)) {
+                return (string) $value;
+            }
+            return $value;
+        }
+        if ($this->isDecimalObject($value)) {
+            if ($this->isDecimalCast($column)) {
+                return $this->toDecimalValue($value);
+            }
+            if ($this->isFloatCast($column)) {
+                $s = $this->decimalObjectToString($value);
+                return $s === null ? $value : (float) $s;
+            }
+            if ($this->isIntCast($column)) {
+                $s = $this->decimalObjectToString($value);
+                return $s === null ? $value : (int) $s;
+            }
+            if ($this->isStringCast($column)) {
+                $s = $this->decimalObjectToString($value);
+                return $s === null ? $value : $s;
+            }
+            return $this->toDecimalValue($value);
+        }
+
+        if ($value === '' && ($this->isDecimalCast($column) || $this->isDateTimeCast($column))) {
+            return null;
+        }
+
+        if ($this->isDecimalCast($column)) {
+            return $this->toDecimalValue($value);
+        }
+
+        if ($this->isDateTimeCast($column)) {
+            return $this->toDateTimeValue($value, $this->isDateCast($column));
+        }
+
+        if ($this->isIntCast($column)) {
+            if ($value instanceof \DateTimeInterface) {
+                return $value->getTimestamp();
+            }
+            return (int) $value;
+        }
+
+        if ($this->isFloatCast($column)) {
+            if ($value instanceof \DateTimeInterface) {
+                return (float) $value->getTimestamp();
+            }
+            return (float) $value;
+        }
+
+        if ($this->isBoolCast($column)) {
+            if (is_string($value)) {
+                $lower = strtolower(trim($value));
+                if (in_array($lower, ['1', 'true', 'yes', 'on'], true)) {
+                    return true;
+                }
+                if (in_array($lower, ['0', 'false', 'no', 'off', ''], true)) {
+                    return false;
+                }
+            }
+            return (bool) $value;
+        }
+
+        if ($this->isStringCast($column)) {
+            if ($value instanceof \DateTimeInterface) {
+                return $value->format('Y-m-d H:i:s');
+            }
+            if (is_array($value)) {
+                return json_encode($value);
+            }
+            if (is_bool($value)) {
+                return $value ? '1' : '0';
+            }
+            return (string) $value;
+        }
+
+        if ($this->isArrayCast($column)) {
+            if (is_array($value)) {
+                return $value;
+            }
+            if (is_string($value)) {
+                $decoded = json_decode($value, true);
+                if (json_last_error() === JSON_ERROR_NONE) {
+                    return $decoded;
+                }
+                return $value;
+            }
+            if (is_object($value)) {
+                $decoded = json_decode(json_encode($value), true);
+                return is_array($decoded) ? $decoded : $value;
+            }
+            return $value;
+        }
+
+        // No cast: same datetime behaviour as with cast for DateTime objects.
+        // Carbon/DateTime already works via DateTimeExtension, normalize it to DateTimeImmutable
+        // so with cast and without cast return the same type. No space format read, value only.
+        // String stays string, int stays int, Tarantool errors if type is wrong.
+        if ($value instanceof \DateTimeInterface) {
+            if ($value instanceof \DateTimeImmutable) {
+                return $value;
+            }
+            return new \DateTimeImmutable($value->format('Y-m-d H:i:s.u'), $value->getTimezone() ?: null);
+        }
+        return $value;
+    }
+
+    protected function normalizeValueForRead(string $column, mixed $value): mixed
+    {
+        if ($value === null) {
+            return null;
+        }
+
+        // Decimal on read must be string, never an object the caller has to import.
+        if ($value instanceof \Tarantool\Nosql\Support\Decimal) {
+            $str = (string) $value;
+            if ($this->isFloatCast($column)) {
+                return (float) $str;
+            }
+            if ($this->isIntCast($column)) {
+                return (int) $str;
+            }
+            $scale = $this->decimalCastScale($column);
+            if ($this->isDecimalCast($column) && $scale !== null) {
+                return (string) (new \Tarantool\Nosql\Support\Decimal($str))->toScale($scale);
+            }
+            return $str;
+        }
+        if ($this->isDecimalObject($value)) {
+            $s = $this->decimalObjectToString($value);
+            if ($s === null) {
+                return $value;
+            }
+            if ($this->isFloatCast($column)) {
+                return (float) $s;
+            }
+            if ($this->isIntCast($column)) {
+                return (int) $s;
+            }
+            $scale = $this->decimalCastScale($column);
+            if ($this->isDecimalCast($column) && $scale !== null) {
+                return (new \Tarantool\Nosql\Support\Decimal($s))->toScale($scale);
+            }
+            return $s;
+        }
+
+        if ($this->isDecimalCast($column)) {
+            if (is_numeric($value)) {
+                $scale = $this->decimalCastScale($column);
+                if ($scale !== null) {
+                    return (string) (new \Tarantool\Nosql\Support\Decimal((string) $value))->toScale($scale);
+                }
+                return (string) $value;
+            }
+            return $value;
+        }
+
+        if ($this->isDateTimeCast($column)) {
+            if ($value instanceof \DateTimeInterface) {
+                $dt = $value instanceof \DateTimeImmutable ? $value : new \DateTimeImmutable($value->format('Y-m-d H:i:s.u'), $value->getTimezone() ?: null);
+                if ($this->isDateCast($column)) {
+                    $dt = $dt->setTime(0, 0, 0, 0);
+                }
+                return $dt;
+            }
+            if (is_string($value)) {
+                if (strtolower($value) === 'null' || $value === '') {
+                    return null;
+                }
+                $dt = new \DateTimeImmutable($value);
+                if ($this->isDateCast($column)) {
+                    $dt = $dt->setTime(0, 0, 0, 0);
+                }
+                return $dt;
+            }
+            if (is_int($value) || is_float($value)) {
+                throw new \InvalidArgumentException(
+                    "Field '{$column}' with datetime cast expects datetime, got int/float. Int timestamps are not allowed."
+                );
+            }
+            return $value;
+        }
+
+        if ($this->isIntCast($column)) {
+            if ($value instanceof \DateTimeInterface) {
+                return $value->getTimestamp();
+            }
+            return (int) $value;
+        }
+
+        if ($this->isFloatCast($column)) {
+            if ($value instanceof \DateTimeInterface) {
+                return (float) $value->getTimestamp();
+            }
+            return (float) $value;
+        }
+
+        if ($this->isBoolCast($column)) {
+            if (is_string($value)) {
+                $lower = strtolower(trim($value));
+                if (in_array($lower, ['1', 'true', 'yes', 'on'], true)) {
+                    return true;
+                }
+                if (in_array($lower, ['0', 'false', 'no', 'off', ''], true)) {
+                    return false;
+                }
+            }
+            return (bool) $value;
+        }
+
+        if ($this->isStringCast($column)) {
+            if ($value instanceof \DateTimeInterface) {
+                return $value->format('Y-m-d H:i:s');
+            }
+            if (is_array($value)) {
+                return json_encode($value);
+            }
+            if (is_bool($value)) {
+                return $value ? '1' : '0';
+            }
+            return (string) $value;
+        }
+
+        if ($this->isArrayCast($column)) {
+            if (is_array($value)) {
+                return $value;
+            }
+            if (is_string($value)) {
+                $decoded = json_decode($value, true);
+                if (json_last_error() === JSON_ERROR_NONE) {
+                    return $decoded;
+                }
+                return $value;
+            }
+            if (is_object($value)) {
+                $decoded = json_decode(json_encode($value), true);
+                return is_array($decoded) ? $decoded : $value;
+            }
+            return $value;
+        }
+
+        // No cast: keep DateTime as DateTimeImmutable, same as with cast.
+        // Decimal already handled above as string. No space format read, value only.
+        if ($value instanceof \DateTimeInterface) {
+            if ($value instanceof \DateTimeImmutable) {
+                return $value;
+            }
+            return new \DateTimeImmutable($value->format('Y-m-d H:i:s.u'), $value->getTimezone() ?: null);
+        }
+        return $value;
     }
 
     /**
@@ -303,6 +766,9 @@ class Builder
      * STRICT type check: don't let Tarantool give cryptic "expected unsigned".
      * If index is unsigned/integer and value is string, throw with clear message.
      * Builder will NOT coerce "123" -> 123 silently in get().
+     * Note: if the column has an int cast, normalizeValueForWrite already cast it to int,
+     * so this check sees an int. If it has a decimal/datetime cast, value is Decimal/DateTime,
+     * not string/int, so this check skips. That is intentional.
      */
     protected function assertKeyType(string $column, mixed $value): void
     {
@@ -360,6 +826,10 @@ class Builder
             foreach ($this->wheres as $column => $cond) {
                 $value = is_array($cond) ? $cond['value'] : $cond;
                 $operator = is_array($cond) ? ($cond['operator'] ?? '=') : '=';
+                // Array param for call(), e.g. declined_ids = [5,6], stays array.
+                if (! is_array($value)) {
+                    $value = $this->normalizeValueForWrite($column, $value);
+                }
                 // Range: send ['>=' => 300], so Lua check_value() sees the operator.
                 // Exact: send scalar. Array param like declined_ids=[5,6]: send array as-is.
                 $params[$column] = $operator !== '=' ? [$operator => $value] : $value;
@@ -399,6 +869,9 @@ class Builder
             $returns = array_is_list($response) ? $response : [$response];
             $mapped = array_map(function ($row) {
                 if (!is_array($row)) return $row;
+                foreach ($row as $field => $v) {
+                    $row[$field] = $this->normalizeValueForRead((string) $field, $v);
+                }
                 return new ReadOnlyRecord($row);
             }, $returns);
 
@@ -442,6 +915,11 @@ class Builder
                 "Tried: where(['{$column}' => [1,4,10]]). Use range: where(['{$column}' => ['>=' => \$from]]) or a procedure."
             );
         }
+
+        // Cast-driven conversion before index / type checks.
+        // decimal: string "123.45" -> Decimal, datetime: string -> DateTimeImmutable, int: "123" -> 123.
+        // No cast: value passes through, assertKeyType / Tarantool will error if wrong.
+        $value = $this->normalizeValueForWrite($column, $value);
 
         // STRICT: No fallback. If index doesn't exist, throw here, not in Tarantool.
         $this->assertIndexExists($column);
@@ -683,7 +1161,14 @@ class Builder
             foreach ($this->wheres as $column => $cond) {
                 $value = is_array($cond) ? $cond['value'] : $cond;
                 $operator = is_array($cond) ? ($cond['operator'] ?? '=') : '=';
+                if (! is_array($value)) {
+                    $value = $this->normalizeValueForWrite($column, $value);
+                }
                 $searchParams[$column] = $operator !== '=' ? [$operator => $value] : $value;
+            }
+
+            foreach ($values as $field => $v) {
+                $values[$field] = $this->normalizeValueForWrite($field, $v);
             }
 
             $client = $this->connection->getTarantoolClient();
@@ -719,6 +1204,9 @@ class Builder
                 );
             }
 
+            foreach ($row as $field => $v) {
+                $row[$field] = $this->normalizeValueForRead((string) $field, $v);
+            }
             return new ReadOnlyRecord($row);
         }
 
@@ -773,6 +1261,7 @@ class Builder
 
         $operations = null;
         foreach ($values as $fieldName => $value) {
+            $value = $this->normalizeValueForWrite($fieldName, $value);
             $index = array_search($fieldName, $this->schema, true);
             if ($index === false) {
                 throw new \InvalidArgumentException("Field '{$fieldName}' not found in explicit schema for table '{$this->table}'.");
@@ -807,7 +1296,7 @@ class Builder
 
         $tuple = [];
         foreach ($this->schema as $index => $fieldName) {
-            $tuple[$index] = $attributes[$fieldName] ?? null;
+            $tuple[$index] = $this->normalizeValueForWrite($fieldName, $attributes[$fieldName] ?? null);
         }
 
         $response = $space->insert($tuple);
@@ -841,6 +1330,9 @@ class Builder
             foreach ($this->wheres as $column => $cond) {
                 $value = is_array($cond) ? $cond['value'] : $cond;
                 $operator = is_array($cond) ? ($cond['operator'] ?? '=') : '=';
+                if (! is_array($value)) {
+                    $value = $this->normalizeValueForWrite($column, $value);
+                }
                 // Range: send ['>=' => 300], so Lua check_value() sees the operator.
                 // Exact: send scalar. Array param like declined_ids=[5,6]: send array as-is.
                 $params[$column] = $operator !== '=' ? [$operator => $value] : $value;
@@ -854,6 +1346,9 @@ class Builder
             }
             $row = array_is_list($response) ? $response[0] : $response;
             if (!is_array($row)) return $row;
+            foreach ($row as $field => $v) {
+                $row[$field] = $this->normalizeValueForRead((string) $field, $v);
+            }
             return new ReadOnlyRecord($row);
         }
 
@@ -912,7 +1407,8 @@ class Builder
                     "Tarantool tuple index [{$index}] in table '{$this->table}' has no matching schema field name."
                 );
             }
-            $row[$this->schema[$index]] = $value;
+            $field = $this->schema[$index];
+            $row[$field] = $this->normalizeValueForRead($field, $value);
         }
 
         return new ReadOnlyRecord($row);

@@ -373,7 +373,7 @@ class Blueprint extends BaseBlueprint
 
     public function date($column): Fluent
     {
-        return $this->addTarantoolColumn('string', $column);
+        return $this->addTarantoolColumn('datetime', $column);
     }
 
     public function dateTime($column, $precision = null): Fluent

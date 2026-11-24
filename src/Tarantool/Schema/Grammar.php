@@ -63,7 +63,7 @@ class Grammar extends BaseGrammar
             'unsignedInteger', 'unsignedBigInteger', 'unsignedSmallInteger', 'unsignedTinyInteger', 'unsignedMediumInteger' => 'unsigned',
             'boolean' => 'boolean',
             'dateTime', 'dateTimeTz', 'timestamp', 'timestampTz' => 'datetime',
-            'date' => 'string',
+            'date' => 'datetime',
             'decimal' => 'decimal',
             'double', 'float' => 'double',
             'json', 'jsonb', 'map' => 'map',
