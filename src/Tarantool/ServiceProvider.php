@@ -5,6 +5,7 @@ namespace Tarantool\Nosql;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\ServiceProvider as BaseServiceProvider;
 use Tarantool\Nosql\Console\Commands\Migrate;
+use Tarantool\Nosql\Validation\DatabasePresenceVerifier;
 
 class ServiceProvider extends BaseServiceProvider
 {
@@ -14,6 +15,13 @@ class ServiceProvider extends BaseServiceProvider
             __DIR__ . '/../../config/tarantool.php',
             'tarantool'
         );
+
+        // Laravel builds its validator Factory from the 'validation.presence' binding,
+        // so extending it covers $request->validate(), Validator::make() and FormRequests.
+        // Models are auto-discovered; tables with no Tarantool model fall back to the SQL verifier.
+        $this->app->extend('validation.presence', function ($verifier, $app) {
+            return new DatabasePresenceVerifier($app['db']);
+        });
     }
 
     public function boot()
@@ -47,6 +55,12 @@ class ServiceProvider extends BaseServiceProvider
             $config['name'] = $name;
             return new Connection($config, $name);
         });
+
+        // If the validator factory was already built before this provider booted,
+        // swap the verifier on the live instance too.
+        if ($this->app->resolved('validator')) {
+            $this->app['validator']->setPresenceVerifier($this->app['validation.presence']);
+        }
 
         if ($this->app->runningInConsole()) {
             $this->publishes([

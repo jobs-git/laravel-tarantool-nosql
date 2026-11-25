@@ -92,6 +92,16 @@ class Builder
         $this->modelClass = $modelClass;
     }
 
+    # Pass the PDO checks
+    public function useWritePdo(): static
+    {
+        return $this;
+    }
+
+    public function useReadPdo(): static
+    {
+        return $this;
+    }
     public function withCasts(array $casts): static
     {
         $this->casts = $casts;
