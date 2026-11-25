@@ -2,47 +2,53 @@
 
 namespace Tarantool\Nosql;
 
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\ServiceProvider as BaseServiceProvider;
 use Tarantool\Nosql\Console\Commands\Migrate;
-use Tarantool\Client\Client;
 
 class ServiceProvider extends BaseServiceProvider
 {
     public function register()
     {
-        // 1. Merge default package config into database connections automatically
         $this->mergeConfigFrom(
-            __DIR__ . '/../../config/tarantool.php', 'database.connections'
+            __DIR__ . '/../../config/tarantool.php',
+            'tarantool'
         );
-
-        // 2. Dynamically register container bindings for ALL configured Tarantool connections
-        $connections = array_keys(config('database.connections', []));
-
-        foreach ($connections as $name) {
-            $driver = config("database.connections.{$name}.driver");
-
-            if ($driver === 'tarantool') {
-                $this->app->singleton("tarantool.connection.{$name}", function ($app) use ($name) {
-                    $config = $app['config']["database.connections.{$name}"] ?? [];
-                    $config['name'] = $name;
-
-                    return new Connection($config, $name);
-                });
-            }
-        }
-
-        // 3. Register 'tarantool' as a native driver in Laravel's DatabaseManager
-        $this->app->resolving('db', function ($db) {
-            $db->extend('tarantool', function ($config, $name) {
-                $config['name'] = $name;
-                return new Connection($config, $name);
-            });
-        });
     }
 
     public function boot()
     {
-        // Optionally allow publishing the config file if the user wants to customize it
+        $packageConfig = config('tarantool', []);
+        $existingConfig = config('database.connections.tarantool', []);
+
+        $merged = array_merge($packageConfig, $existingConfig);
+
+        if (empty($merged['database']) && !empty(env('DB_DATABASE'))) {
+            $merged['database'] = env('DB_DATABASE');
+        }
+        if (empty($merged['host']) && !empty(env('DB_HOST'))) {
+            $merged['host'] = env('DB_HOST');
+        }
+        if (empty($merged['port']) && !empty(env('DB_PORT'))) {
+            $merged['port'] = (int) env('DB_PORT');
+        }
+        if (empty($merged['username']) && !empty(env('DB_USERNAME'))) {
+            $merged['username'] = env('DB_USERNAME');
+        }
+        if (empty($merged['password']) && !empty(env('DB_PASSWORD'))) {
+            $merged['password'] = env('DB_PASSWORD');
+        }
+
+        $merged['driver'] = 'tarantool';
+
+        config()->set('database.connections.tarantool', $merged);
+        config()->set('tarantool', $merged);
+
+        DB::extend('tarantool', function ($config, $name) {
+            $config['name'] = $name;
+            return new Connection($config, $name);
+        });
+
         if ($this->app->runningInConsole()) {
             $this->publishes([
                 __DIR__ . '/../../config/tarantool.php' => config_path('tarantool.php'),

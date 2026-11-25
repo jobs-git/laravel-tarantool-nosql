@@ -1,17 +1,13 @@
 #!/usr/bin/env bash
 
-# Capture the absolute path of tests/ and the package root (1 level up)
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PACKAGE_ROOT="$(dirname "$SCRIPT_DIR")"
 
 echo "[*] Package root detected at: $PACKAGE_ROOT"
 
-# 1. Create a secure temporary directory
 TEMP_DIR=$(mktemp -d -t tarantool_ephemeral_XXXXXX)
 echo "[*] Created ephemeral sandbox at: $TEMP_DIR"
 
-# Ensure cleanup kills the background tarantool process and deletes the temp dir
 cleanup() {
     echo "[*] Stopping ephemeral Tarantool instance and cleaning up..."
     if [ ! -z "$TARANTOOL_PID" ]; then
@@ -24,7 +20,6 @@ trap cleanup EXIT
 
 cd "$TEMP_DIR"
 
-# 2. Spin up an isolated local Tarantool instance and grant testuser super privileges
 echo "[*] Booting isolated ephemeral Tarantool instance on port 3311..."
 tarantool -e "
 box.cfg{
@@ -42,20 +37,28 @@ box.schema.user.grant('testuser', 'super', nil, nil, {if_not_exists = true})
 " > "$TEMP_DIR/tarantool.log" 2>&1 &
 
 TARANTOOL_PID=$!
-sleep 2 # Give Tarantool a moment to initialize
+sleep 2
 
-# 3. Initialize a throwaway Composer project and allow plugins automatically
+export DB_CONNECTION=tarantool
+export DB_HOST=127.0.0.1
+export DB_PORT=3311
+export DB_USERNAME=testuser
+export DB_PASSWORD=testpassword
+export DB_DATABASE=app
+export TARANTOOL_HOST=127.0.0.1
+export TARANTOOL_PORT=3311
+export TARANTOOL_USERNAME=testuser
+export TARANTOOL_PASSWORD=testpassword
+export TARANTOOL_DATABASE=app
+
 echo "[*] Initializing temporary Composer project..."
 composer init --no-interaction --stability=dev --name="test/tarantool-ephemeral" > /dev/null 2>&1
 composer config allow-plugins true > /dev/null 2>&1
-
-# Configure path repository pointing to package root with explicit symlink disabling
 composer config repositories.local '{"type": "path", "url": "'"$PACKAGE_ROOT"'", "options": {"symlink": false}}'
 
 echo "[*] Installing required packages..."
 composer require --dev --no-interaction illuminate/database "pestphp/pest:^2.0|^3.0" "local/laravel-tarantool-nosql:*"
 
-# 4. Create a clean, minimal phpunit.xml
 echo "[*] Creating phpunit.xml..."
 cat << 'EOF' > phpunit.xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -65,13 +68,19 @@ cat << 'EOF' > phpunit.xml
             <directory>tests</directory>
         </testsuite>
     </testsuites>
+    <php>
+        <env name="DB_CONNECTION" value="tarantool" force="true" />
+        <env name="DB_HOST" value="127.0.0.1" force="true" />
+        <env name="DB_PORT" value="3311" force="true" />
+        <env name="DB_USERNAME" value="testuser" force="true" />
+        <env name="DB_PASSWORD" value="testpassword" force="true" />
+        <env name="DB_DATABASE" value="app" force="true" />
+    </php>
 </phpunit>
 EOF
 
-# 5. Copy permanent tests directory into the ephemeral sandbox workspace
 echo "[*] Copying package tests into sandbox..."
 cp -r "$SCRIPT_DIR" "$TEMP_DIR/tests"
 
-# 6. Run Pest cleanly across all split files
 echo "[*] Executing Pest test suite..."
 vendor/bin/pest
