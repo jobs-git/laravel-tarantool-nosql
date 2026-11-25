@@ -18,31 +18,30 @@ class ServiceProvider extends BaseServiceProvider
 
     public function boot()
     {
+        $packageDatabasePath = __DIR__ . '/../../config/database.php';
+
+        if (file_exists($packageDatabasePath)) {
+            $packageDatabase = require $packageDatabasePath;
+
+            if (config('database.default') === null && isset($packageDatabase['default'])) {
+                config()->set('database.default', $packageDatabase['default']);
+            }
+
+            foreach ($packageDatabase['connections'] ?? [] as $name => $connection) {
+                if (config("database.connections.{$name}") === null) {
+                    config()->set("database.connections.{$name}", $connection);
+                }
+            }
+        }
+
         $packageConfig = config('tarantool', []);
-        $existingConfig = config('database.connections.tarantool', []);
+        $existingTarantool = config('database.connections.tarantool', []);
 
-        $merged = array_merge($packageConfig, $existingConfig);
+        $mergedTarantool = array_merge($packageConfig, $existingTarantool);
+        $mergedTarantool['driver'] = 'tarantool';
 
-        if (empty($merged['database']) && !empty(env('DB_DATABASE'))) {
-            $merged['database'] = env('DB_DATABASE');
-        }
-        if (empty($merged['host']) && !empty(env('DB_HOST'))) {
-            $merged['host'] = env('DB_HOST');
-        }
-        if (empty($merged['port']) && !empty(env('DB_PORT'))) {
-            $merged['port'] = (int) env('DB_PORT');
-        }
-        if (empty($merged['username']) && !empty(env('DB_USERNAME'))) {
-            $merged['username'] = env('DB_USERNAME');
-        }
-        if (empty($merged['password']) && !empty(env('DB_PASSWORD'))) {
-            $merged['password'] = env('DB_PASSWORD');
-        }
-
-        $merged['driver'] = 'tarantool';
-
-        config()->set('database.connections.tarantool', $merged);
-        config()->set('tarantool', $merged);
+        config()->set('database.connections.tarantool', $mergedTarantool);
+        config()->set('tarantool', $mergedTarantool);
 
         DB::extend('tarantool', function ($config, $name) {
             $config['name'] = $name;
