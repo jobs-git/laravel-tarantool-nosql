@@ -95,5 +95,17 @@ return [
             // 'encrypt' => env('DB_ENCRYPT', 'yes'),
             // 'trust_server_certificate' => env('DB_TRUST_SERVER_CERTIFICATE', 'false'),
         ],
+
+        'mysql_source' => [
+            'driver' => 'mysql',
+            'host' => env('SOURCE_DB_HOST', '127.0.0.1'),
+            'port' => (int) env('SOURCE_DB_PORT', 3306),
+            'database' => env('SOURCE_DB_DATABASE', 'servenex'),
+            'username' => env('SOURCE_DB_USERNAME', 'root'),
+            'password' => env('SOURCE_DB_PASSWORD', ''),
+            'prefix' => '',
+            'charset' => 'utf8mb4',
+            'collation' => 'utf8mb4_unicode_ci',
+        ],
     ]
 ];
