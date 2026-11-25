@@ -424,4 +424,60 @@ abstract class Model extends BaseModel
 
         return $value;
     }
+
+        public function castAttribute($key, $value)
+    {
+        $casts = $this->getCasts();
+        $castType = null;
+        if (isset($casts[$key])) {
+            $c = trim((string) $casts[$key]);
+            $pos = strpos($c, ':');
+            if ($pos !== false) {
+                $c = substr($c, 0, $pos);
+            }
+            $castType = strtolower($c);
+        }
+
+        if (in_array($castType, ['array', 'json', 'object', 'collection'], true)) {
+            if ($value === null) {
+                return null;
+            }
+            if (is_string($value) && strtolower(trim($value)) === 'null') {
+                return null;
+            }
+            if (is_array($value)) {
+                if ($castType === 'object') {
+                    return json_decode((string) json_encode($value));
+                }
+                if ($castType === 'collection') {
+                    return collect($value);
+                }
+                return $value;
+            }
+            if (is_object($value)) {
+                if ($castType === 'object') {
+                    return json_decode((string) json_encode($value));
+                }
+                $decoded = json_decode((string) json_encode($value), true);
+                if ($castType === 'collection') {
+                    return collect(is_array($decoded) ? $decoded : []);
+                }
+                return is_array($decoded) ? $decoded : $value;
+            }
+        }
+
+        return parent::castAttribute($key, $value);
+    }
+
+    public function fromJson($value, $asObject = false)
+    {
+        if (is_array($value)) {
+            return $value;
+        }
+        if (is_object($value)) {
+            $decoded = json_decode((string) json_encode($value), true);
+            return is_array($decoded) ? $decoded : $value;
+        }
+        return parent::fromJson($value);
+    }
 }

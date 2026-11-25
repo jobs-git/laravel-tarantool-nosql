@@ -42,6 +42,40 @@ class EntityTestResource
     }
 }
 
+class EntityTestBasket extends Model
+{
+    protected $table = 'entity_baskets';
+
+    protected $primaryKey = 'id';
+
+    public $incrementing = false;
+
+    public $timestamps = false;
+
+    public array $schema = ['id', 'items', 'meta'];
+
+    protected $casts = [
+        'items' => 'array',
+        'meta' => 'json',
+    ];
+}
+
+class EntityTestBasketResource
+{
+    public function __construct(private $resource)
+    {
+    }
+
+    public function toArray(): array
+    {
+        return [
+            'id' => $this->resource->id,
+            'items' => $this->resource->items,
+            'meta' => $this->resource->meta,
+        ];
+    }
+}
+
 beforeEach(function () {
     Capsule::schema()->dropIfExists('entity_users');
 
@@ -251,5 +285,50 @@ test('builder without model fallback still returns ReadOnlyRecord with toArray',
         'id' => 1,
         'name' => 'Ada',
         'email' => 'ada@test.org',
+    ]);
+});
+
+test('array cast toArray does not throw json_decode error in resource', function () {
+    Capsule::schema()->dropIfExists('entity_baskets');
+
+    Capsule::schema()->create('entity_baskets', function (Blueprint $table) {
+        $table->integer('id');
+        $table->json('items');
+        $table->json('meta');
+        $table->primary('id');
+    });
+
+    EntityTestBasket::create([
+        'id' => 1,
+        'items' => ['first' => 'sku-1', 'second' => 'sku-2'],
+        'meta' => ['source' => 'checkout', 'total' => 120],
+    ]);
+
+    $row = EntityTestBasket::where(['id' => 1])->first();
+
+    expect($row)->toBeInstanceOf(EntityTestBasket::class);
+    expect($row->items)->toBe(['first' => 'sku-1', 'second' => 'sku-2']);
+    expect($row->meta)->toBe(['source' => 'checkout', 'total' => 120]);
+
+    $array = $row->toArray();
+
+    expect($array)->toBe([
+        'id' => 1,
+        'items' => ['first' => 'sku-1', 'second' => 'sku-2'],
+        'meta' => ['source' => 'checkout', 'total' => 120],
+    ]);
+
+    expect(json_decode($row->toJson(), true))->toBe([
+        'id' => 1,
+        'items' => ['first' => 'sku-1', 'second' => 'sku-2'],
+        'meta' => ['source' => 'checkout', 'total' => 120],
+    ]);
+
+    $resource = new EntityTestBasketResource($row);
+
+    expect($resource->toArray())->toBe([
+        'id' => 1,
+        'items' => ['first' => 'sku-1', 'second' => 'sku-2'],
+        'meta' => ['source' => 'checkout', 'total' => 120],
     ]);
 });
