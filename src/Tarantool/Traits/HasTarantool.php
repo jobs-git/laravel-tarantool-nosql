@@ -9,6 +9,7 @@ use Tarantool\Nosql\Query\Builder;
 
 trait HasTarantool
 {
+    protected bool $tarantoolFromBuilder = false;
     /**
      * Normalize string 'null' representations from Tarantool tuples.
      * 
@@ -45,12 +46,17 @@ trait HasTarantool
             app("tarantool.connection.{$connectionName}"),
             $spaceName,
             $instance->getKeyName(),
-            $instance->schema ?? []
+            $instance->schema ?? [],
+            static::class
         );
 
         return $builder->$method(...$parameters);
     }
 
+    public function setTarantoolFromBuilder(bool $value = true): void
+    {
+        $this->tarantoolFromBuilder = $value;
+    }
     /**
      * Intercept instance method calls to block misuse.
      */
@@ -70,6 +76,88 @@ trait HasTarantool
 
         throw new \BadMethodCallException(
             "Method [" . static::class . "::{$method}] cannot be called dynamically or on an instance. Use static context [ClassName::{$method}()] instead."
+        );
+    }
+
+    /**
+     * Enforce Model Instance Immutability: Block $user->name = 'x'
+     */
+    public function __set($key, $value)
+    {
+        throw new \RuntimeException(
+            "Tarantool strict standard enforced: Returned records are read-only. " .
+            "Cannot mutate '{$key}' directly; use " . static::class . "::where(['id' => \$id])->update([...])."
+        );
+    }
+
+    /**
+     * Enforce Model Instance Immutability: Block unset($user->name)
+     */
+    public function __unset($key)
+    {
+        throw new \RuntimeException(
+            "Tarantool strict standard enforced: Returned records are read-only. Cannot unset '{$key}'."
+        );
+    }
+
+    /**
+     * Enforce Model Instance Immutability: Block $user['name'] = 'x'
+     */
+    public function offsetSet(mixed $offset, mixed $value): void
+    {
+        throw new \RuntimeException(
+            "Tarantool strict standard enforced: Returned records are read-only. " .
+            "Cannot mutate '{$offset}' directly; use " . static::class . "::where(['id' => \$id])->update([...])."
+        );
+    }
+
+    /**
+     * Enforce Model Instance Immutability: Block unset($user['name'])
+     */
+    public function offsetUnset(mixed $offset): void
+    {
+        throw new \RuntimeException(
+            "Tarantool strict standard enforced: Returned records are read-only. Cannot unset '{$offset}'."
+        );
+    }
+
+    /**
+     * Enforce Model Instance Immutability: Block $user->push()
+     */
+    public function push()
+    {
+        throw new \BadMethodCallException(
+            "Model instances are immutable. Direct execution of \$user->push() is disabled."
+        );
+    }
+
+    /**
+     * Enforce Model Instance Immutability: Block $user->touch()
+     */
+    public function touch($attribute = null)
+    {
+        throw new \BadMethodCallException(
+            "Model instances are immutable. Direct execution of \$user->touch() is disabled."
+        );
+    }
+
+    /**
+     * Enforce Model Instance Immutability: Block $user->increment()
+     */
+    public function increment($column, $amount = 1, array $extra = [])
+    {
+        throw new \BadMethodCallException(
+            "Model instances are immutable. Direct execution of \$user->increment() is disabled. Use static context instead: " . static::class . "::where(['id' => \$id])->update([...])"
+        );
+    }
+
+    /**
+     * Enforce Model Instance Immutability: Block $user->decrement()
+     */
+    public function decrement($column, $amount = 1, array $extra = [])
+    {
+        throw new \BadMethodCallException(
+            "Model instances are immutable. Direct execution of \$user->decrement() is disabled. Use static context instead: " . static::class . "::where(['id' => \$id])->update([...])"
         );
     }
 
@@ -167,6 +255,72 @@ trait HasTarantool
 
     public function getAttributeValue($key)
     {
+        $raw = $this->attributes[$key] ?? null;
+
+        $casts = $this->getCasts();
+        $castType = null;
+        if (isset($casts[$key])) {
+            $c = trim((string) $casts[$key]);
+            $pos = strpos($c, ':');
+            if ($pos !== false) {
+                $c = substr($c, 0, $pos);
+            }
+            $castType = strtolower($c);
+        }
+        $isDateCast = in_array($castType, ['datetime', 'immutable_datetime', 'timestamp', 'custom_datetime', 'date', 'immutable_date', 'custom_date'], true);
+
+        if ($this->tarantoolFromBuilder && $isDateCast) {
+            if ($raw === null) {
+                return null;
+            }
+            if (is_string($raw) && strtolower(trim($raw)) === 'null') {
+                return null;
+            }
+            if ($raw instanceof \DateTimeInterface) {
+                $dt = $raw instanceof \DateTimeImmutable ? $raw : new \DateTimeImmutable($raw->format('Y-m-d H:i:s.u'), $raw->getTimezone() ?: null);
+                if (in_array($castType, ['date', 'immutable_date', 'custom_date'], true)) {
+                    $dt = $dt->setTime(0, 0, 0, 0);
+                }
+                return $dt;
+            }
+            if (is_string($raw) && $raw !== '') {
+                $dt = new \DateTimeImmutable($raw);
+                if (in_array($castType, ['date', 'immutable_date', 'custom_date'], true)) {
+                    $dt = $dt->setTime(0, 0, 0, 0);
+                }
+                return $dt;
+            }
+        }
+
+        if ($this->tarantoolFromBuilder && $castType === null && $raw instanceof \DateTimeInterface) {
+            return $raw instanceof \DateTimeImmutable ? $raw : new \DateTimeImmutable($raw->format('Y-m-d H:i:s.u'), $raw->getTimezone() ?: null);
+        }
+
+        if (in_array($castType, ['array', 'json', 'object', 'collection'], true)) {
+            if ($raw === null) {
+                return null;
+            }
+            if (is_array($raw)) {
+                if ($castType === 'object') {
+                    return json_decode((string) json_encode($raw));
+                }
+                if ($castType === 'collection') {
+                    return collect($raw);
+                }
+                return $raw;
+            }
+            if (is_object($raw)) {
+                if ($castType === 'object') {
+                    return json_decode((string) json_encode($raw));
+                }
+                $decoded = json_decode((string) json_encode($raw), true);
+                if ($castType === 'collection') {
+                    return collect(is_array($decoded) ? $decoded : []);
+                }
+                return is_array($decoded) ? $decoded : $raw;
+            }
+        }
+
         $value = parent::getAttributeValue($key);
 
         if (is_string($value) && strtolower($value) === 'null') {

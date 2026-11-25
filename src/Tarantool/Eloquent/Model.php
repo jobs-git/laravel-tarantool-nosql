@@ -11,6 +11,7 @@ use Tarantool\Nosql\ReadOnlyRecord;
 
 abstract class Model extends BaseModel
 {
+    protected bool $tarantoolFromBuilder = false;
     /**
      * Normalize string 'null' representations from Tarantool tuples.
      * 
@@ -69,7 +70,8 @@ abstract class Model extends BaseModel
             app("tarantool.connection.{$connectionName}"),
             $spaceName,
             $instance->getKeyName(),
-            $instance->schema ?? []
+            $instance->schema ?? [],
+            static::class
         );
 
         // Casts drive conversion in Builder. No format guessing.
@@ -78,6 +80,10 @@ abstract class Model extends BaseModel
         return $builder->$method(...$parameters);
     }
 
+    public function setTarantoolFromBuilder(bool $value = true): void
+    {
+        $this->tarantoolFromBuilder = $value;
+    }
     /**
      * Override BaseModel::on() so it returns our Query Builder,
      * not Laravel's Eloquent Builder. Otherwise on()->call() fails.
@@ -130,7 +136,8 @@ abstract class Model extends BaseModel
             $tarantoolConnection,
             $spaceName,
             $instance->getKeyName(),
-            $instance->schema ?? []
+            $instance->schema ?? [],
+            static::class
         );
 
         $builder->withCasts($instance->getCasts());
@@ -159,6 +166,88 @@ abstract class Model extends BaseModel
 
         throw new \BadMethodCallException(
             "Method [" . static::class . "::{$method}] cannot be called dynamically or on an instance. Use static context [ClassName::{$method}()] instead."
+        );
+    }
+
+    /**
+     * Enforce Model Instance Immutability: Block $user->name = 'x'
+     */
+    public function __set($key, $value)
+    {
+        throw new \RuntimeException(
+            "Tarantool strict standard enforced: Returned records are read-only. " .
+            "Cannot mutate '{$key}' directly; use " . static::class . "::where(['id' => \$id])->update([...])."
+        );
+    }
+
+    /**
+     * Enforce Model Instance Immutability: Block unset($user->name)
+     */
+    public function __unset($key)
+    {
+        throw new \RuntimeException(
+            "Tarantool strict standard enforced: Returned records are read-only. Cannot unset '{$key}'."
+        );
+    }
+
+    /**
+     * Enforce Model Instance Immutability: Block $user['name'] = 'x'
+     */
+    public function offsetSet(mixed $offset, mixed $value): void
+    {
+        throw new \RuntimeException(
+            "Tarantool strict standard enforced: Returned records are read-only. " .
+            "Cannot mutate '{$offset}' directly; use " . static::class . "::where(['id' => \$id])->update([...])."
+        );
+    }
+
+    /**
+     * Enforce Model Instance Immutability: Block unset($user['name'])
+     */
+    public function offsetUnset(mixed $offset): void
+    {
+        throw new \RuntimeException(
+            "Tarantool strict standard enforced: Returned records are read-only. Cannot unset '{$offset}'."
+        );
+    }
+
+    /**
+     * Enforce Model Instance Immutability: Block $user->push()
+     */
+    public function push()
+    {
+        throw new \BadMethodCallException(
+            "Model instances are immutable. Direct execution of \$user->push() is disabled."
+        );
+    }
+
+    /**
+     * Enforce Model Instance Immutability: Block $user->touch()
+     */
+    public function touch($attribute = null)
+    {
+        throw new \BadMethodCallException(
+            "Model instances are immutable. Direct execution of \$user->touch() is disabled."
+        );
+    }
+
+    /**
+     * Enforce Model Instance Immutability: Block $user->increment()
+     */
+    public function increment($column, $amount = 1, array $extra = [])
+    {
+        throw new \BadMethodCallException(
+            "Model instances are immutable. Direct execution of \$user->increment() is disabled. Use static context instead: " . static::class . "::where(['id' => \$id])->update([...])"
+        );
+    }
+
+    /**
+     * Enforce Model Instance Immutability: Block $user->decrement()
+     */
+    public function decrement($column, $amount = 1, array $extra = [])
+    {
+        throw new \BadMethodCallException(
+            "Model instances are immutable. Direct execution of \$user->decrement() is disabled. Use static context instead: " . static::class . "::where(['id' => \$id])->update([...])"
         );
     }
 
@@ -239,9 +328,6 @@ abstract class Model extends BaseModel
     {
         $raw = $this->attributes[$key] ?? null;
 
-        // Datetime cast prioritized, same as Builder. Int must error, never timestamp.
-        // Parent would silently do setTimestamp on int, so guard here.
-        // No space format read, value only. Without cast, let parent return as is.
         $casts = $this->getCasts();
         $castType = null;
         if (isset($casts[$key])) {
@@ -264,9 +350,58 @@ abstract class Model extends BaseModel
             );
         }
 
-        // If attributes hold a Decimal object, turn it into string before
-        // Laravel's decimal cast sees it. No import of 3rd party Decimal,
-        // check by class name.
+        if ($this->tarantoolFromBuilder && $isDateCast) {
+            if ($raw === null) {
+                return null;
+            }
+            if (is_string($raw) && strtolower(trim($raw)) === 'null') {
+                return null;
+            }
+            if ($raw instanceof \DateTimeInterface) {
+                $dt = $raw instanceof \DateTimeImmutable ? $raw : new \DateTimeImmutable($raw->format('Y-m-d H:i:s.u'), $raw->getTimezone() ?: null);
+                if (in_array($castType, ['date', 'immutable_date', 'custom_date'], true)) {
+                    $dt = $dt->setTime(0, 0, 0, 0);
+                }
+                return $dt;
+            }
+            if (is_string($raw) && $raw !== '') {
+                $dt = new \DateTimeImmutable($raw);
+                if (in_array($castType, ['date', 'immutable_date', 'custom_date'], true)) {
+                    $dt = $dt->setTime(0, 0, 0, 0);
+                }
+                return $dt;
+            }
+        }
+
+        if ($this->tarantoolFromBuilder && $castType === null && $raw instanceof \DateTimeInterface) {
+            return $raw instanceof \DateTimeImmutable ? $raw : new \DateTimeImmutable($raw->format('Y-m-d H:i:s.u'), $raw->getTimezone() ?: null);
+        }
+
+        if (in_array($castType, ['array', 'json', 'object', 'collection'], true)) {
+            if ($raw === null) {
+                return null;
+            }
+            if (is_array($raw)) {
+                if ($castType === 'object') {
+                    return json_decode((string) json_encode($raw));
+                }
+                if ($castType === 'collection') {
+                    return collect($raw);
+                }
+                return $raw;
+            }
+            if (is_object($raw)) {
+                if ($castType === 'object') {
+                    return json_decode((string) json_encode($raw));
+                }
+                $decoded = json_decode((string) json_encode($raw), true);
+                if ($castType === 'collection') {
+                    return collect(is_array($decoded) ? $decoded : []);
+                }
+                return is_array($decoded) ? $decoded : $raw;
+            }
+        }
+
         if (is_object($raw)) {
             $class = strtolower(get_class($raw));
             if (str_contains($class, 'decimal') && (method_exists($raw, '__toString') || method_exists($raw, 'toString'))) {
@@ -280,7 +415,6 @@ abstract class Model extends BaseModel
             return null;
         }
 
-        // Even if parent returned a Decimal object, Model must return string for decimal casts.
         if (is_object($value)) {
             $class = strtolower(get_class($value));
             if (str_contains($class, 'decimal') && (method_exists($value, '__toString') || method_exists($value, 'toString'))) {

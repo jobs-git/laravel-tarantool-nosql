@@ -76,21 +76,31 @@ class Builder
     /** @var array<string,string> column => cast, e.g. ['amount' => 'decimal:2', 'created_at' => 'datetime'] */
     protected array $casts = [];
 
+    protected ?string $modelClass = null;
+
     public function __construct(
         Connection $connection,
         string $table,
         string $primaryKey,
-        array $schema
+        array $schema,
+        ?string $modelClass = null
     ) {
         $this->connection = $connection;
         $this->table = $table;
         $this->primaryKey = $primaryKey;
         $this->schema = $schema;
+        $this->modelClass = $modelClass;
     }
 
     public function withCasts(array $casts): static
     {
         $this->casts = $casts;
+        return $this;
+    }
+
+    public function withModel(string $modelClass): static
+    {
+        $this->modelClass = $modelClass;
         return $this;
     }
 
@@ -872,7 +882,7 @@ class Builder
                 foreach ($row as $field => $v) {
                     $row[$field] = $this->normalizeValueForRead((string) $field, $v);
                 }
-                return new ReadOnlyRecord($row);
+                return $this->newRecordFromRow($row);
             }, $returns);
 
             return collect($mapped);
@@ -1207,7 +1217,7 @@ class Builder
             foreach ($row as $field => $v) {
                 $row[$field] = $this->normalizeValueForRead((string) $field, $v);
             }
-            return new ReadOnlyRecord($row);
+            return $this->newRecordFromRow($row);
         }
 
         // Normal per-tuple update path
@@ -1290,7 +1300,7 @@ class Builder
     /**
      * Insert a new record using positional schema mapping.
      */
-    public function create(array $attributes): ReadOnlyRecord
+    public function create(array $attributes): mixed
     {
         $space = $this->connection->getTarantoolClient()->getSpace($this->table);
 
@@ -1349,7 +1359,7 @@ class Builder
             foreach ($row as $field => $v) {
                 $row[$field] = $this->normalizeValueForRead((string) $field, $v);
             }
-            return new ReadOnlyRecord($row);
+            return $this->newRecordFromRow($row);
         }
 
         // 1. Prevent unbounded deletes (blanket table wipes)
@@ -1396,9 +1406,32 @@ class Builder
     }
 
     /**
+     * Create the return record.
+     * When called via Model, return the Eloquent entity, otherwise ReadOnlyRecord.
+     * Uses setRawAttributes so Model::__set is not triggered during hydration.
+     * exists and wasRecentlyCreated are public properties on BaseModel, so they bypass __set.
+     */
+    protected function newRecordFromRow(array $row): mixed
+    {
+        if ($this->modelClass !== null && class_exists($this->modelClass)) {
+            $instance = new $this->modelClass;
+            if ($instance instanceof \Illuminate\Database\Eloquent\Model) {
+                $instance->setRawAttributes($row, true);
+                $instance->exists = true;
+                $instance->wasRecentlyCreated = false;
+                if (method_exists($instance, 'setTarantoolFromBuilder')) {
+                    $instance->setTarantoolFromBuilder(true);
+                }
+                return $instance;
+            }
+        }
+        return new ReadOnlyRecord($row);
+    }
+
+    /**
      * Convert a raw numerical Tarantool tuple back into an associative array.
      */
-    protected function tupleToRow(array $tuple): ReadOnlyRecord
+    protected function tupleToRow(array $tuple): mixed
     {
         $row = [];
         foreach ($tuple as $index => $value) {
@@ -1411,6 +1444,6 @@ class Builder
             $row[$field] = $this->normalizeValueForRead($field, $value);
         }
 
-        return new ReadOnlyRecord($row);
+        return $this->newRecordFromRow($row);
     }
 }
