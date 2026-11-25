@@ -6,8 +6,11 @@ namespace Tarantool\Nosql\Eloquent;
 
 use Illuminate\Database\Eloquent\Model as BaseModel;
 use Illuminate\Database\Eloquent\SoftDeletes;
+use Illuminate\Support\Facades\DB;
+use Tarantool\Nosql\Connection;
 use Tarantool\Nosql\Query\Builder;
 use Tarantool\Nosql\ReadOnlyRecord;
+use Throwable;
 
 abstract class Model extends BaseModel
 {
@@ -66,8 +69,10 @@ abstract class Model extends BaseModel
             $spaceName = "{$prefixString}{$unprefixedTable}";
         }
         
+        $connection = static::resolveTarantoolConnection($connectionName);
+
         $builder = new Builder(
-            app("tarantool.connection.{$connectionName}"),
+            $connection,
             $spaceName,
             $instance->getKeyName(),
             $instance->schema ?? [],
@@ -113,23 +118,25 @@ abstract class Model extends BaseModel
         }
 
         // Don't trust $connection for the binding - it may be 'default' in Pest
-        // Try requested, then tarantool (the one __callStatic uses), then default
+        // Try requested, then tarantool, then default
         $tarantoolConnection = null;
-        foreach (["tarantool.connection.{$connection}", "tarantool.connection.tarantool", "tarantool.connection.default"] as $binding) {
+        $last = null;
+        foreach (array_values(array_unique([$connection, 'tarantool', 'default'])) as $candidateName) {
             try {
-                $candidate = app($binding);
-                if ($candidate instanceof \Tarantool\Nosql\Connection) {
-                    $tarantoolConnection = $candidate;
-                    break;
-                }
-            } catch (\Throwable $e) {
+                $tarantoolConnection = static::resolveTarantoolConnection($candidateName);
+                break;
+            } catch (Throwable $e) {
+                $last = $e;
                 continue;
             }
         }
 
         if ($tarantoolConnection === null) {
-            // Let it throw with the original name if nothing worked
-            $tarantoolConnection = app("tarantool.connection.{$connection}");
+            throw new \RuntimeException(
+                "Unable to resolve Tarantool connection. Tried: {$connection}, tarantool, default",
+                0,
+                $last
+            );
         }
 
         $builder = new Builder(
@@ -256,7 +263,7 @@ abstract class Model extends BaseModel
      */
     public static function raw(string $expression)
     {
-        return app('tarantool.connection.tarantool')->evaluate($expression);
+        return static::resolveTarantoolConnection('tarantool')->evaluate($expression);
     }
     
     /**
@@ -320,6 +327,67 @@ abstract class Model extends BaseModel
         if (!in_array($primaryKey, $instance->schema, true)) {
             throw new \RuntimeException(
                 "Model [" . static::class . "] primary key '{$primaryKey}' is missing from the explicit \$schema array."
+            );
+        }
+    }
+
+    /**
+     * Primary path is DB::connection(), which is what the ServiceProvider
+     * registers via DB::extend('tarantool', ...).
+     *
+     * The app('tarantool.connection.*') path is kept only as a fallback
+     * for Capsule-only / test setups where the DB manager is not bootstrapped
+     * but app() was stubbed to return a Capsule connection.
+     *
+     * Only our own "is not a Tarantool connection" error is fatal.
+     * Any other error from DB::connection(), including "A facade root
+     * has not been set" in tests, falls through to the app() fallback.
+     */
+    protected static function resolveTarantoolConnection(string $connectionName): Connection
+    {
+        $dbError = null;
+
+        try {
+            $conn = DB::connection($connectionName);
+
+            if ($conn instanceof Connection) {
+                return $conn;
+            }
+
+            throw new \RuntimeException(
+                "Connection [{$connectionName}] is not a Tarantool connection, got " .
+                (is_object($conn) ? get_class($conn) : gettype($conn)) . "."
+            );
+        } catch (Throwable $e) {
+            if ($e instanceof \RuntimeException
+                && str_starts_with($e->getMessage(), "Connection [{$connectionName}] is not a Tarantool")
+            ) {
+                throw $e;
+            }
+
+            $dbError = $e;
+        }
+
+        try {
+            $conn = app("tarantool.connection.{$connectionName}");
+
+            if ($conn instanceof Connection) {
+                return $conn;
+            }
+
+            throw new \RuntimeException("Connection [{$connectionName}] is not a Tarantool connection.");
+        } catch (Throwable $e) {
+            if ($e instanceof \RuntimeException
+                && str_starts_with($e->getMessage(), "Connection [{$connectionName}] is not a Tarantool")
+            ) {
+                throw $e;
+            }
+
+            throw new \RuntimeException(
+                "Unable to resolve Tarantool connection [{$connectionName}]. " .
+                "Register it via DB::extend('tarantool', ...) and use DB::connection('{$connectionName}').",
+                0,
+                $dbError ?? $e
             );
         }
     }
@@ -450,7 +518,7 @@ abstract class Model extends BaseModel
                     return json_decode((string) json_encode($value));
                 }
                 if ($castType === 'collection') {
-                    return collect($value);
+                    return collect(is_array($value) ? $value : []);
                 }
                 return $value;
             }
