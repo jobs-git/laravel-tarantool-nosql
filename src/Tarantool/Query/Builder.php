@@ -6,74 +6,61 @@ use Tarantool\Client\Schema\Criteria;
 use Tarantool\Client\Schema\Operations;
 use Tarantool\Nosql\Connection;
 use Tarantool\Nosql\ReadOnlyRecord;
+use Tarantool\Nosql\Support\Decimal;
 
 /**
  * Standardized Database Query Examples:
- * 
+ *
  * // Read a single record
  * $user = User::where(['id' => $id])->first();
- * 
- * // Update multiple records (Mass update style - fast, skips events)
- * User::where(['status' => 'pending'])->update(['status' => 'active']);
- * 
+ *
+ * // Update a single record by primary key
+ * User::where(['id' => $id])->update(['status' => 'active']);
+ *
  * // Call stored procedure - call() picks procedure like on() picks connection
  * // Read: 1 map input
  * User::call('get_user')->where(['id' => $id])->first();
  * User::call('get_all_active_users')->where([])->first();
- * User::call('procedure')->where(['lat' => $lat, 'lng' => $lng])->first();
- * User::on('tarantool')->call('procedure')->where(['lat' => $lat, 'lng' => $lng])->first();
  * // Write: 2 maps input - search map + update map
  * User::call('assign_closest')->where(['lat' => $lat, 'lng' => $lng])->update(['status' => 'assigned']);
  *
- * // Range select - ENABLED, returns many rows
+ * // Range select - returns many rows
  * User::where(['created_at' => ['>=' => $ts]])->limit(20)->offset(40)->get();
  * User::where(['score' => ['>' => 3]])->get(); // defaults to limit 1000
  *
- * // Multi-ID IN list - STILL BLOCKED, non-contiguous iteration
+ * // Multi-ID IN list - BLOCKED, non-contiguous iteration
  * // User::where(['id' => [1,4,10]])->get(); // throws
  *
- * // limit / offset for procedure - appended to the SAME 1 map, Lua ignores if unused
- * User::call('list_orders')->where(['status' => 'active'])->limit(20)->offset(40)->get();
- *
  * // Ordering - STRICT: must be same column as where() for normal select
- * User::where(['created_at' => ['<=' => $now]])->orderBy('created_at', 'desc')->first();
- * User::where(['created_at' => ['>=' => $ts]])->orderByDesc('created_at')->limit(20)->get();
- * // Procedure: order_by / order_dir appended to same 1 map, Lua ignores if unused
- * User::call('list_orders')->where(['status' => 'active'])->orderBy('created_at', 'desc')->get();
- *
- * // Ordering - MISMATCHED 4: filter is right, order is wrong in Tarantool.
- * // Tarantool only has EQ, REQ, GT, GE, LT, LE. GT/GE are asc, LT/LE are desc.
- * // > + desc, >= + desc, < + asc, <= + asc have no single iterator for both filter and order.
- * // For those 4: fetch all with filter iterator, array_reverse() in PHP, return all.
- * // Slicing those 4 with limit()/offset() is unsupported and throws, because offset would skip from the wrong end.
- * // Use a procedure if you need those 4 with limit/offset.
+ * // Mismatched 4 (> + desc, >= + desc, < + asc, <= + asc): fetch with the filter
+ * // iterator, reverse in PHP. Slicing those with limit()/offset() throws.
+ * // first() is allowed with mismatched.
  *
  * // Casts - Model $casts drive conversion, no format guessing.
- * // protected $casts = ['amount' => 'decimal:2', 'created_at' => 'datetime', 'is_active' => 'boolean'];
- * // decimal: int/float/string/any Decimal object -> Support\Decimal on write, string on read.
- * // datetime: string/DateTime -> DateTimeImmutable on write, DateTimeImmutable on read. Int throws, never timestamp.
- * // datetime works with and without cast for DateTime objects like Carbon, cast is prioritized for string and int.
- * // No cast: value passes through, Tarantool errors if type is wrong. No space format read.
+ * // decimal: -> Support\Decimal on write, string on read.
+ * // datetime: string/DateTime -> DateTimeImmutable. Int throws, never timestamp.
+ * // No cast: value passes through, Tarantool errors if type is wrong.
  */
-
 class Builder
 {
     protected Connection $connection;
     protected string $table;
     protected string $primaryKey;
     protected array $schema;
+    /** @var array<string, array{value: mixed, operator: string}> */
     protected array $wheres = [];
     protected bool $whereCalled = false;
     protected ?int $limit = null;
     protected ?int $offset = null;
     protected bool $hasExplicitLimit = false;
     protected bool $hasExplicitOffset = false;
+    protected bool $isFirstCall = false;
     protected ?string $procedure = null;
     protected ?string $orderBy = null;
     protected string $orderDirection = 'asc';
     protected static array $procedureSignatureCache = [];
 
-    /** @var array<string,string> column => cast, e.g. ['amount' => 'decimal:2', 'created_at' => 'datetime'] */
+    /** @var array<string,string> column => cast */
     protected array $casts = [];
 
     protected ?string $modelClass = null;
@@ -86,7 +73,7 @@ class Builder
         ?string $modelClass = null
     ) {
         $this->connection = $connection;
-        $this->table = $table;
+        $this->table = $this->prefixTable($table);
         $this->primaryKey = $primaryKey;
         $this->schema = $schema;
         $this->modelClass = $modelClass;
@@ -102,6 +89,7 @@ class Builder
     {
         return $this;
     }
+
     public function withCasts(array $casts): static
     {
         $this->casts = $casts;
@@ -117,6 +105,66 @@ class Builder
     public function getCasts(): array
     {
         return $this->casts;
+    }
+
+    public function getConnection(): Connection
+    {
+        return $this->connection;
+    }
+
+    public function getTable(): string
+    {
+        return $this->table;
+    }
+
+    public function getPrimaryKey(): string
+    {
+        return $this->primaryKey;
+    }
+
+    public function getSchema(): array
+    {
+        return $this->schema;
+    }
+
+    public function getModelClass(): ?string
+    {
+        return $this->modelClass;
+    }
+
+    /**
+     * Strip a table prefix from a column (receipts.transaction_id -> transaction_id).
+     */
+    protected function unqualifiedColumn(string $column): string
+    {
+        $pos = strrpos($column, '.');
+        return $pos === false ? $column : substr($column, $pos + 1);
+    }
+
+    /**
+     * Prefix a table to a space name, idempotently.
+     */
+    protected function prefixTable(string $table): string
+    {
+        $db = '';
+        if (is_object($this->connection) && method_exists($this->connection, 'getDatabase')) {
+            try { $db = (string) $this->connection->getDatabase(); } catch (\Throwable $e) { $db = ''; }
+        }
+        if ($db === '') {
+            try { $db = (string) (config('database.connections.tarantool.database') ?? ''); } catch (\Throwable $e) { $db = ''; }
+        }
+        if ($db === '' || str_starts_with($table, $db . '_')) {
+            return $table;
+        }
+        return $db . '_' . $table;
+    }
+
+    public function getModel(): mixed
+    {
+        if ($this->modelClass !== null && class_exists($this->modelClass)) {
+            return new $this->modelClass;
+        }
+        return new ReadOnlyRecord([]);
     }
 
     // --- Cast helpers ---
@@ -199,15 +247,15 @@ class Builder
         return $this->getCastType($column) === 'string';
     }
 
+    // FIX: the duplicate isDecimalObject() declaration was removed. Only this one remains.
     protected function isDecimalObject(mixed $value): bool
     {
         if (! is_object($value)) {
             return false;
         }
-        if ($value instanceof \Tarantool\Nosql\Support\Decimal) {
+        if ($value instanceof Decimal) {
             return true;
         }
-        // No import of 3rd party Decimal. Class name contains "decimal" + __toString / toString.
         $class = strtolower(get_class($value));
         if (! str_contains($class, 'decimal')) {
             return false;
@@ -244,176 +292,210 @@ class Builder
         }
     }
 
-    protected function toDecimalValue(mixed $value): mixed
+    protected function normalizeValueForWrite(string $column, mixed $value): mixed
+    {
+        $column = $this->unqualifiedColumn($column);
+        $cast = $this->casts[$column] ?? null;
+        $castType = $cast !== null ? strtolower(trim(explode(':', (string) $cast)[0])) : null;
+        $isDateCast = in_array($castType, ['datetime', 'immutable_datetime', 'timestamp', 'custom_datetime', 'date', 'immutable_date', 'custom_date'], true);
+
+        // Only an explicit cast throws for int. No cast: pass the int to Tarantool
+        // so Tarantool throws RequestFailed (expected datetime, got unsigned).
+        if ($isDateCast) {
+            if (is_int($value) || is_float($value)) {
+                throw new \InvalidArgumentException("Datetime expects string 'Y-m-d H:i:s' or DateTime, got int/float '{$value}'. Int timestamps are not allowed.");
+            }
+            if (is_string($value) && $value !== '' && ctype_digit(trim($value))) {
+                throw new \InvalidArgumentException("Datetime expects string 'Y-m-d H:i:s' or DateTime, got numeric string '{$value}'. Int timestamps are not allowed.");
+            }
+            if ($value instanceof \DateTimeInterface) {
+                $dt = $value instanceof \DateTimeImmutable ? $value : new \DateTimeImmutable($value->format('Y-m-d H:i:s.u'), $value->getTimezone() ?: null);
+                if (in_array($castType, ['date', 'immutable_date', 'custom_date'], true)) $dt = $dt->setTime(0, 0, 0, 0);
+                return $dt;
+            }
+            if (is_string($value) && $value !== '') {
+                try {
+                    $dt = new \DateTimeImmutable($value);
+                } catch (\Throwable $e) {
+                    throw new \InvalidArgumentException("Datetime expects string 'Y-m-d H:i:s' or DateTime, got string '{$value}'.");
+                }
+                if (in_array($castType, ['date', 'immutable_date', 'custom_date'], true)) $dt = $dt->setTime(0, 0, 0, 0);
+                return $dt;
+            }
+        }
+
+        return $this->normalizeValueForWriteRest($column, $value);
+    }
+
+    // FIX: this method now exists inside the class that Pest loads.
+    protected function normalizeValueForWriteRest(string $column, mixed $value): mixed
     {
         if ($value === null) {
             return null;
         }
-        if ($value instanceof \Tarantool\Nosql\Support\Decimal) {
+
+        $cast = $this->getCastForColumn($column);
+        $castBase = $cast !== null ? strtolower(explode(':', $cast, 2)[0]) : null;
+        $castParam = $cast !== null && str_contains($cast, ':') ? explode(':', $cast, 2)[1] : null;
+
+        if ($cast !== null) {
+            // Decimal: send a Support\Decimal so the msgpack extension packs it as a real decimal.
+            if ($castBase === 'decimal') {
+                $str = $this->decimalToString($value);
+                $dec = new Decimal($str);
+                if ($castParam !== null && is_numeric($castParam)) {
+                    return new Decimal($dec->toScale((int) $castParam));
+                }
+                return $dec;
+            }
+
+            if (in_array($castBase, ['datetime', 'immutable_datetime', 'immutable_date', 'date', 'custom_datetime', 'timestamp'], true)) {
+                if (is_int($value) || is_float($value)) {
+                    throw new \InvalidArgumentException("Tarantool datetime cast for [{$column}] rejects int/float, never treats it as timestamp.");
+                }
+                if (is_string($value) && is_numeric(trim($value))) {
+                    throw new \InvalidArgumentException("Tarantool datetime cast for [{$column}] rejects numeric string, never treats it as timestamp.");
+                }
+                if ($value instanceof \DateTimeInterface) {
+                    $dt = \DateTimeImmutable::createFromInterface($value);
+                    if (in_array($castBase, ['date', 'immutable_date'], true)) {
+                        $dt = $dt->setTime(0, 0, 0);
+                    }
+                    return $dt;
+                }
+                if (is_string($value)) {
+                    try {
+                        $dt = new \DateTimeImmutable($value);
+                    } catch (\Throwable $e) {
+                        throw new \InvalidArgumentException("Tarantool datetime cast for [{$column}] cannot parse string [{$value}].");
+                    }
+                    if (in_array($castBase, ['date', 'immutable_date'], true)) {
+                        $dt = $dt->setTime(0, 0, 0);
+                    }
+                    return $dt;
+                }
+                throw new \InvalidArgumentException("Tarantool datetime cast for [{$column}] got unsupported type.");
+            }
+
+            if (in_array($castBase, ['int', 'integer'], true)) {
+                if ($this->isDecimalObject($value)) {
+                    return (int) (string) $value;
+                }
+                if (is_bool($value)) {
+                    return $value ? 1 : 0;
+                }
+                if (is_numeric($value)) {
+                    return (int) $value;
+                }
+                throw new \InvalidArgumentException("Tarantool int cast for [{$column}] got non-numeric value.");
+            }
+
+            if (in_array($castBase, ['float', 'double', 'real'], true)) {
+                if ($this->isDecimalObject($value)) {
+                    return (float) (string) $value;
+                }
+                if (is_bool($value)) {
+                    return $value ? 1.0 : 0.0;
+                }
+                if (is_numeric($value)) {
+                    return (float) $value;
+                }
+                throw new \InvalidArgumentException("Tarantool float cast for [{$column}] got non-numeric value.");
+            }
+
+            if (in_array($castBase, ['bool', 'boolean'], true)) {
+                if (is_bool($value)) {
+                    return $value;
+                }
+                if (is_int($value) || is_float($value)) {
+                    return $value != 0;
+                }
+                if (is_string($value)) {
+                    $lower = strtolower(trim($value));
+                    if (in_array($lower, ['true', '1', 'yes', 'on'], true)) {
+                        return true;
+                    }
+                    if (in_array($lower, ['false', '0', 'no', 'off', ''], true)) {
+                        return false;
+                    }
+                }
+                throw new \InvalidArgumentException("Tarantool bool cast for [{$column}] got unsupported value.");
+            }
+
+            if ($castBase === 'string') {
+                if ($value instanceof \DateTimeInterface) {
+                    return $value->format('Y-m-d H:i:s');
+                }
+                if (is_bool($value)) {
+                    return $value ? '1' : '0';
+                }
+                if ($this->isDecimalObject($value)) {
+                    return (string) $value;
+                }
+                if (is_array($value)) {
+                    return json_encode($value);
+                }
+                return (string) $value;
+            }
+
+            if (in_array($castBase, ['array', 'json', 'object', 'collection'], true)) {
+                if (is_array($value)) {
+                    return $value;
+                }
+                if (is_string($value)) {
+                    $decoded = json_decode($value, true);
+                    if (json_last_error() === JSON_ERROR_NONE && is_array($decoded)) {
+                        return $decoded;
+                    }
+                    throw new \InvalidArgumentException("Tarantool array cast for [{$column}] got invalid JSON string.");
+                }
+                if (is_object($value)) {
+                    return (array) $value;
+                }
+                return $value;
+            }
+        }
+
+        // No cast: never invent a timestamp, never coerce strings/ints.
+        if ($value instanceof \DateTimeInterface) {
+            return \DateTimeImmutable::createFromInterface($value);
+        }
+
+        // Support\Decimal passes through untouched so Tarantool receives a decimal.
+        if ($value instanceof Decimal) {
             return $value;
         }
         if ($this->isDecimalObject($value)) {
             $s = $this->decimalObjectToString($value);
-            if ($s === null) {
-                return $value;
-            }
-            return new \Tarantool\Nosql\Support\Decimal($s);
+            return $s === null ? $value : new Decimal($s);
         }
-        return new \Tarantool\Nosql\Support\Decimal((string) $value);
+
+        return $value;
     }
 
-    protected function toDateTimeValue(mixed $value, bool $isDate = false): mixed
+    protected function getCastForColumn(string $column): ?string
     {
-        if ($value === null) {
-            return null;
+        if (isset($this->casts[$column])) {
+            return (string) $this->casts[$column];
         }
-        if ($value instanceof \DateTimeImmutable) {
-            $dt = $value;
-        } elseif ($value instanceof \DateTimeInterface) {
-            $dt = new \DateTimeImmutable($value->format('Y-m-d H:i:s.u'), $value->getTimezone() ?: null);
-        } elseif (is_int($value) || is_float($value)) {
-            throw new \InvalidArgumentException(
-                "Datetime expects string 'Y-m-d H:i:s' or DateTime, got int/float '{$value}'. Int timestamps are not allowed."
-            );
-        } else {
-            $s = trim((string) $value);
-            if ($s === '' || strtolower($s) === 'null') {
-                return null;
-            }
-            if (! $this->isDateTimeString($s)) {
-                throw new \InvalidArgumentException(
-                    "Datetime expects string 'Y-m-d H:i:s' or DateTime, got string '{$s}'."
-                );
-            }
-            $dt = new \DateTimeImmutable($s);
-        }
-        if ($isDate) {
-            $dt = $dt->setTime(0, 0, 0, 0);
-        }
-        return $dt;
+        return null;
     }
 
-    protected function normalizeValueForWrite(string $column, mixed $value): mixed
+    protected function decimalToString(mixed $value): string
     {
-        if ($value === null) {
-            return null;
-        }
-
-        // Decimal object passes through even without a cast.
-        // Lets Import pass Support\Decimal directly, and lets a caller pass
-        // a 3rd party Decimal object without the package importing it.
-        if ($value instanceof \Tarantool\Nosql\Support\Decimal) {
-            if ($this->isFloatCast($column)) {
-                return (float) (string) $value;
-            }
-            if ($this->isIntCast($column)) {
-                return (int) (string) $value;
-            }
-            if ($this->isStringCast($column)) {
-                return (string) $value;
-            }
-            return $value;
-        }
         if ($this->isDecimalObject($value)) {
-            if ($this->isDecimalCast($column)) {
-                return $this->toDecimalValue($value);
-            }
-            if ($this->isFloatCast($column)) {
-                $s = $this->decimalObjectToString($value);
-                return $s === null ? $value : (float) $s;
-            }
-            if ($this->isIntCast($column)) {
-                $s = $this->decimalObjectToString($value);
-                return $s === null ? $value : (int) $s;
-            }
-            if ($this->isStringCast($column)) {
-                $s = $this->decimalObjectToString($value);
-                return $s === null ? $value : $s;
-            }
-            return $this->toDecimalValue($value);
+            return (string) $this->decimalObjectToString($value);
         }
-
-        if ($value === '' && ($this->isDecimalCast($column) || $this->isDateTimeCast($column))) {
-            return null;
+        if (is_bool($value)) {
+            return $value ? '1' : '0';
         }
-
-        if ($this->isDecimalCast($column)) {
-            return $this->toDecimalValue($value);
-        }
-
-        if ($this->isDateTimeCast($column)) {
-            return $this->toDateTimeValue($value, $this->isDateCast($column));
-        }
-
-        if ($this->isIntCast($column)) {
-            if ($value instanceof \DateTimeInterface) {
-                return $value->getTimestamp();
-            }
-            return (int) $value;
-        }
-
-        if ($this->isFloatCast($column)) {
-            if ($value instanceof \DateTimeInterface) {
-                return (float) $value->getTimestamp();
-            }
-            return (float) $value;
-        }
-
-        if ($this->isBoolCast($column)) {
-            if (is_string($value)) {
-                $lower = strtolower(trim($value));
-                if (in_array($lower, ['1', 'true', 'yes', 'on'], true)) {
-                    return true;
-                }
-                if (in_array($lower, ['0', 'false', 'no', 'off', ''], true)) {
-                    return false;
-                }
-            }
-            return (bool) $value;
-        }
-
-        if ($this->isStringCast($column)) {
-            if ($value instanceof \DateTimeInterface) {
-                return $value->format('Y-m-d H:i:s');
-            }
-            if (is_array($value)) {
-                return json_encode($value);
-            }
-            if (is_bool($value)) {
-                return $value ? '1' : '0';
+        if (is_int($value) || is_float($value) || is_string($value)) {
+            if (is_string($value) && ! is_numeric(trim($value))) {
+                throw new \InvalidArgumentException("Tarantool decimal cast got non-numeric string [{$value}].");
             }
             return (string) $value;
         }
-
-        if ($this->isArrayCast($column)) {
-            if (is_array($value)) {
-                return $value;
-            }
-            if (is_string($value)) {
-                $decoded = json_decode($value, true);
-                if (json_last_error() === JSON_ERROR_NONE) {
-                    return $decoded;
-                }
-                return $value;
-            }
-            if (is_object($value)) {
-                $decoded = json_decode(json_encode($value), true);
-                return is_array($decoded) ? $decoded : $value;
-            }
-            return $value;
-        }
-
-        // No cast: same datetime behaviour as with cast for DateTime objects.
-        // Carbon/DateTime already works via DateTimeExtension, normalize it to DateTimeImmutable
-        // so with cast and without cast return the same type. No space format read, value only.
-        // String stays string, int stays int, Tarantool errors if type is wrong.
-        if ($value instanceof \DateTimeInterface) {
-            if ($value instanceof \DateTimeImmutable) {
-                return $value;
-            }
-            return new \DateTimeImmutable($value->format('Y-m-d H:i:s.u'), $value->getTimezone() ?: null);
-        }
-        return $value;
+        throw new \InvalidArgumentException('Tarantool decimal cast got unsupported type.');
     }
 
     protected function normalizeValueForRead(string $column, mixed $value): mixed
@@ -423,8 +505,11 @@ class Builder
         }
 
         // Decimal on read must be string, never an object the caller has to import.
-        if ($value instanceof \Tarantool\Nosql\Support\Decimal) {
-            $str = (string) $value;
+        if ($this->isDecimalObject($value)) {
+            $str = $this->decimalObjectToString($value);
+            if ($str === null) {
+                return $value;
+            }
             if ($this->isFloatCast($column)) {
                 return (float) $str;
             }
@@ -433,33 +518,16 @@ class Builder
             }
             $scale = $this->decimalCastScale($column);
             if ($this->isDecimalCast($column) && $scale !== null) {
-                return (string) (new \Tarantool\Nosql\Support\Decimal($str))->toScale($scale);
+                return (new Decimal($str))->toScale($scale);
             }
             return $str;
-        }
-        if ($this->isDecimalObject($value)) {
-            $s = $this->decimalObjectToString($value);
-            if ($s === null) {
-                return $value;
-            }
-            if ($this->isFloatCast($column)) {
-                return (float) $s;
-            }
-            if ($this->isIntCast($column)) {
-                return (int) $s;
-            }
-            $scale = $this->decimalCastScale($column);
-            if ($this->isDecimalCast($column) && $scale !== null) {
-                return (new \Tarantool\Nosql\Support\Decimal($s))->toScale($scale);
-            }
-            return $s;
         }
 
         if ($this->isDecimalCast($column)) {
             if (is_numeric($value)) {
                 $scale = $this->decimalCastScale($column);
                 if ($scale !== null) {
-                    return (string) (new \Tarantool\Nosql\Support\Decimal((string) $value))->toScale($scale);
+                    return (new Decimal((string) $value))->toScale($scale);
                 }
                 return (string) $value;
             }
@@ -550,8 +618,7 @@ class Builder
             return $value;
         }
 
-        // No cast: keep DateTime as DateTimeImmutable, same as with cast.
-        // Decimal already handled above as string. No space format read, value only.
+        // No cast: keep DateTime as DateTimeImmutable.
         if ($value instanceof \DateTimeInterface) {
             if ($value instanceof \DateTimeImmutable) {
                 return $value;
@@ -571,17 +638,11 @@ class Builder
         return $this;
     }
 
-    /**
-     * Alias for limit().
-     */
     public function take(int $value)
     {
         return $this->limit($value);
     }
 
-    /**
-     * Set the number of records to skip.
-     */
     public function offset(int $value)
     {
         $this->offset = $value;
@@ -589,9 +650,6 @@ class Builder
         return $this;
     }
 
-    /**
-     * Alias for offset().
-     */
     public function skip(int $value)
     {
         return $this->offset($value);
@@ -599,14 +657,13 @@ class Builder
 
     /**
      * Order by the index you're selecting on.
-     * Normal select: $column MUST equal where() column, Tarantool can only
-     * order by the index used for select.
-     * Procedure: appended as order_by / order_dir to the same 1 map, Lua ignores if unused.
+     * Normal select: $column MUST equal where() column.
+     * Procedure: appended as order_by / order_dir to the same 1 map.
      */
     public function orderBy(string $column, string $direction = 'asc')
     {
         $direction = strtolower($direction);
-        if (!in_array($direction, ['asc', 'desc'], true)) {
+        if (! in_array($direction, ['asc', 'desc'], true)) {
             throw new \InvalidArgumentException(
                 "Tarantool strict standard enforced: orderBy() direction must be 'asc' or 'desc', got '{$direction}'."
             );
@@ -624,25 +681,16 @@ class Builder
         return $this;
     }
 
-    /**
-     * Alias: orderBy($column, 'desc')
-     */
     public function orderByDesc(string $column)
     {
         return $this->orderBy($column, 'desc');
     }
 
-    /**
-     * Alias: orderBy($column, 'asc')
-     */
     public function orderByAsc(string $column)
     {
         return $this->orderBy($column, 'asc');
     }
 
-    /**
-     * Disabled to prevent shorthand shortcuts. Enforces explicit where-first syntax.
-     */
     public function find($_pk, $columns = ['*'])
     {
         throw new \BadMethodCallException(
@@ -653,18 +701,14 @@ class Builder
 
     /**
      * Get the first matching record.
-     * If call() was used: runs procedure, returns first ReadOnlyRecord.
-     * Otherwise: runs get() -> $space->select()
      */
     public function first($columns = ['*'])
     {
-        // Enforce limit of 1 for single record lookups if not already set
-        // For call() path this becomes params['limit'] = 1, Lua may ignore it.
-        // For normal path this becomes Criteria limit 1.
         // Set directly, not via limit(), so it does not count as explicit slicing.
         if ($this->limit === null) {
             $this->limit = 1;
         }
+        $this->isFirstCall = true;
 
         $results = $this->get($columns);
         if ($results instanceof \Illuminate\Support\Collection) {
@@ -675,10 +719,7 @@ class Builder
 
     /**
      * Set query constraints strictly using an associative array.
-     * Supports exact match: User::where(['status' => 'active'])
-     * Supports operators: User::where(['age' => ['>=' => 18]])
-     * Supports no-params for call(): User::call('proc')->where([])->first()
-     * Supports array param for call(): User::call('find_closest')->where(['declined_ids' => [5,6]])->first()
+     * Every entry is stored as ['value' => ..., 'operator' => ...].
      */
     public function where($conditions)
     {
@@ -689,40 +730,35 @@ class Builder
             );
         }
 
-        if (!is_array($conditions)) {
+        if (! is_array($conditions)) {
             throw new \InvalidArgumentException(
                 "Tarantool strict standard enforced: where() requires an associative array. " .
                 "Use User::where(['id' => \$value]) instead of positional arguments."
             );
         }
 
-        // Mark as called even for where([]) - so call() knows where() was used
         $this->whereCalled = true;
 
         $validOperators = ['>', '>=', '<', '<=', '='];
 
         foreach ($conditions as $column => $value) {
+            $column = $this->unqualifiedColumn((string) $column);
             $operator = '=';
 
             if (is_array($value)) {
                 $opKey = array_key_first($value);
-                
-                // Check if it's a valid operator constraint (e.g. ['>=' => 18])
+
                 if ($opKey !== null && is_string($opKey) && in_array($opKey, $validOperators, true)) {
                     $operator = $opKey;
                     $value = $value[$opKey];
-                } else {
-                    // Array param for call(), e.g. declined_ids = [5,6] or []
-                    // DO NOT throw here - where() doesn't know if this is for call() or for bulk.
-                    // get() / update() / delete() will throw if you try to use it for bulk.
-                    // Keep $value as the whole array, operator stays '='
                 }
+                // Otherwise an array param for call(), keep it whole.
+                // get() / update() / delete() throw if it is used for a bulk query.
             }
 
-            // Store value and operator together in a single structure
             $this->wheres[$column] = [
                 'value' => $value,
-                'operator' => $operator
+                'operator' => $operator,
             ];
         }
 
@@ -731,11 +767,10 @@ class Builder
 
     /**
      * STRICT: No fallback to primary index. Ever.
-     * If column != primaryKey and no index named $column exists on the space,
-     * throw instead of silently using primary / full scan.
      */
     protected function assertIndexExists(string $column): void
     {
+        $column = $this->unqualifiedColumn($column);
         if ($column === $this->primaryKey) {
             return;
         }
@@ -760,23 +795,16 @@ class Builder
     }
 
     /**
-     * Get first part type of an index: 'unsigned', 'string', 'integer', 'number', etc.
-     * Returns null if index doesn't exist (caller already threw) or type unknown.
+     * First part type of an index: 'unsigned', 'string', etc. Null if unknown.
      */
     protected function getIndexPartType(string $column): ?string
     {
+        $column = $this->unqualifiedColumn($column);
         $client = $this->connection->getTarantoolClient();
         $escapedTable = addslashes($this->table);
 
-        if ($column === $this->primaryKey) {
-            // Primary index name is 'primary' in Tarantool, not the field name.
-            $info = $client->evaluate("local idx = box.space['{$escapedTable}'].index['primary']; if idx == nil then return nil end; return idx.parts[1].type");
-            $type = is_array($info) ? ($info[0] ?? null) : $info;
-            return is_string($type) ? $type : null;
-        }
-
-        $escapedColumn = addslashes($column);
-        $info = $client->evaluate("local idx = box.space['{$escapedTable}'].index['{$escapedColumn}']; if idx == nil then return nil end; return idx.parts[1].type");
+        $indexName = $column === $this->primaryKey ? 'primary' : addslashes($column);
+        $info = $client->evaluate("local idx = box.space['{$escapedTable}'].index['{$indexName}']; if idx == nil then return nil end; return idx.parts[1].type");
         $type = is_array($info) ? ($info[0] ?? null) : $info;
 
         return is_string($type) ? $type : null;
@@ -784,11 +812,6 @@ class Builder
 
     /**
      * STRICT type check: don't let Tarantool give cryptic "expected unsigned".
-     * If index is unsigned/integer and value is string, throw with clear message.
-     * Builder will NOT coerce "123" -> 123 silently in get().
-     * Note: if the column has an int cast, normalizeValueForWrite already cast it to int,
-     * so this check sees an int. If it has a decimal/datetime cast, value is Decimal/DateTime,
-     * not string/int, so this check skips. That is intentional.
      */
     protected function assertKeyType(string $column, mixed $value): void
     {
@@ -802,7 +825,7 @@ class Builder
         }
 
         $isUnsigned = in_array($type, ['unsigned', 'integer'], true);
-        $isString = in_array($type, ['string'], true);
+        $isString = $type === 'string';
 
         if ($isUnsigned && is_string($value)) {
             throw new \InvalidArgumentException(
@@ -821,239 +844,273 @@ class Builder
     }
 
     /**
-     * Execute the query and return matching rows.
-     * If call() was used: runs procedure with 1 map, returns Collection.
-     * Otherwise: $space->select() with single index condition.
-     * - Exact (=): default limit 1
-     * - Range (>, >=, <, <=): default limit 1000, use limit() to control
-     * - Array value [1,4,10]: STILL BLOCKED, that's an IN list, not a range
-     * - limit()/take() + offset()/skip() + orderBy() work for both normal and call() paths,
-     *   except mismatched 4 with slicing: > + desc, >= + desc, < + asc, <= + asc + limit()/offset() throws.
+     * Run the query and return a Collection of Models.
      */
     public function get($columns = ['*'])
     {
-        // Procedure path: call -> where -> get() / first()
+        // 1. Procedure path: call() -> where() -> get() / first()
         if ($this->procedure !== null) {
             $this->validateProcedure($this->procedure, 1);
 
-            if (!$this->whereCalled) {
+            if (! $this->whereCalled) {
                 throw new \RuntimeException(
-                    "Tarantool strict standard enforced: call() requires where() after it. " .
-                    "Use Model::call('procedure')->where([...])->first() or ->where([])->first()"
+                    'Tarantool strict standard enforced: call() requires where() after it. ' .
+                    'Use call("proc")->where([...])->get().'
                 );
             }
 
-            foreach ($this->wheres as $column => $cond) {
-                $value = is_array($cond) ? $cond['value'] : $cond;
-                $operator = is_array($cond) ? ($cond['operator'] ?? '=') : '=';
-                // Array param for call(), e.g. declined_ids = [5,6], stays array.
-                if (! is_array($value)) {
-                    $value = $this->normalizeValueForWrite($column, $value);
+            $params = [];
+            // FIX: wheres entries are ['value' => ..., 'operator' => ...].
+            foreach ($this->wheres as $col => $cond) {
+                $col = $this->unqualifiedColumn((string) $col);
+                $value = $cond['value'];
+                $op = $cond['operator'];
+
+                if (in_array($col, ['limit', 'offset', 'order_by', 'order_dir'], true)) {
+                    $params[$col] = $value;
+                    continue;
                 }
-                // Range: send ['>=' => 300], so Lua check_value() sees the operator.
-                // Exact: send scalar. Array param like declined_ids=[5,6]: send array as-is.
-                $params[$column] = $operator !== '=' ? [$operator => $value] : $value;
+                if (! is_array($value)) {
+                    $value = $this->normalizeValueForWrite($col, $value);
+                }
+                $params[$col] = $op !== '=' ? [$op => $value] : $value;
             }
 
-            // Enable limit()/take() + offset()/skip() + orderBy() for call()->where()->get()
-            // Appended to the SAME 1 map, not as extra args.
-            // Lua ignores limit/offset/order_by if not implemented, so safe to always send.
-            // where() wins if you already put limit/offset/order_by in where().
-            // Only inject if set - don't force a default, procedure does its own limiting.
-            // first() already set limit = 1 before calling get(), so first() injects limit = 1.
-            if (!isset($params['limit']) && $this->limit !== null) {
+            if (! isset($params['limit']) && $this->limit !== null) {
                 $params['limit'] = $this->limit;
             }
-            if (!isset($params['offset']) && $this->offset !== null) {
+            if (! isset($params['offset']) && $this->offset !== null) {
                 $params['offset'] = $this->offset;
             }
             if ($this->orderBy !== null) {
-                if (!isset($params['order_by'])) {
-                    $params['order_by'] = $this->orderBy;
+                if (! isset($params['order_by'])) {
+                    $params['order_by'] = $this->unqualifiedColumn($this->orderBy);
                 }
-                if (!isset($params['order_dir'])) {
-                    $params['order_dir'] = $this->orderDirection;
+                if (! isset($params['order_dir'])) {
+                    $params['order_dir'] = strtolower($this->orderDirection);
                 }
             }
 
             $client = $this->connection->getTarantoolClient();
-            // 1 map: where() map + limit/offset/order_by if set
-            // $client->call('find_closest', ['latitude'=>..., 'limit'=>1])
-            // Lua: function(params)
-            $response = $client->call($this->procedure, $params);
+            // FIX: pass the single map as the one argument: function(params).
+            $result = $client->call($this->procedure, $params);
 
-            if (!is_array($response) || $response === []) {
-                return collect([]);
+            // FIX: normalize the three shapes a procedure may return:
+            //  - one map:            [ {..} ]
+            //  - many maps (unpack): [ {..}, {..} ]
+            //  - one list of maps:   [ [ {..}, {..} ] ]
+            $rows = array_values(array_filter((array) $result, fn ($r) => $r !== null));
+            if (
+                count($rows) === 1
+                && is_array($rows[0])
+                && array_is_list($rows[0])
+                && ($rows[0] === [] || is_array($rows[0][0]))
+            ) {
+                $rows = $rows[0];
             }
 
-            $returns = array_is_list($response) ? $response : [$response];
-            $mapped = array_map(function ($row) {
-                if (!is_array($row)) return $row;
-                foreach ($row as $field => $v) {
-                    $row[$field] = $this->normalizeValueForRead((string) $field, $v);
-                }
-                return $this->newRecordFromRow($row);
-            }, $returns);
+            $models = [];
+            foreach ($rows as $row) {
+                $models[] = $this->newRecordFromRow((array) $row);
+            }
 
-            return collect($mapped);
+            return collect($models);
         }
 
-        // Normal select path - STRICT, no unbounded, no fallback
-        if (empty($this->wheres)) {
+        // 2. Normal path: requires exactly one indexed where()
+        if (! $this->whereCalled || $this->wheres === []) {
             throw new \RuntimeException(
-                "Tarantool strict standard enforced: Unbounded select is strictly prohibited. " .
-                "You must specify where() with an indexed column, or use a procedure: " .
-                "Model::call('procedure')->where([])->first(). " .
-                "Tried: ->get() with no where()"
+                'Tarantool strict standard enforced: Unbounded select is blocked. ' .
+                'Use where([...])->get() with one indexed column, or call()->where()->get().'
+            );
+        }
+        if (count($this->wheres) !== 1) {
+            throw new \RuntimeException(
+                'Tarantool strict standard enforced: Multiple where conditions are not supported for normal select, only one indexed where() condition. ' .
+                'Got ' . count($this->wheres) . ' conditions.'
             );
         }
 
-        $space = $this->connection->getTarantoolClient()->getSpace($this->table);
-        $rows = [];
+        // FIX: read value / operator from the stored structure.
+        $column = $this->unqualifiedColumn((string) array_key_first($this->wheres));
+        $cond = $this->wheres[array_key_first($this->wheres)];
+        $operator = $cond['operator'];
+        $value = $cond['value'];
 
-        // Hard architectural defense: strictly forbid multi-criteria queries
-        if (count($this->wheres) > 1) {
-            throw new \RuntimeException(
-                "Tarantool strict standard enforced: Multiple where conditions or chained criteria are strictly prohibited. " .
-                "A query must target a single index/key condition."
-            );
-        }
-
-        $column = array_key_first($this->wheres);
-        $condition = $this->wheres[$column];
-        
-        // Extract value and operator safely
-        $value = is_array($condition) ? $condition['value'] : $condition;
-        $operator = is_array($condition) ? $condition['operator'] : '=';
-
-        // STILL BLOCKED: array value like [1,4,10] is a non-contiguous IN list.
-        // Tarantool select key [1,4,10] is a composite key, not IN.
-        // Use range operator or procedure instead.
         if (is_array($value)) {
             throw new \RuntimeException(
                 "Tarantool strict standard enforced: Multi-ID / array-based lookups are strictly prohibited to prevent non-contiguous iteration. " .
-                "Tried: where(['{$column}' => [1,4,10]]). Use range: where(['{$column}' => ['>=' => \$from]]) or a procedure."
+                "Use getByKeys() for relations."
             );
         }
 
-        // Cast-driven conversion before index / type checks.
-        // decimal: string "123.45" -> Decimal, datetime: string -> DateTimeImmutable, int: "123" -> 123.
-        // No cast: value passes through, assertKeyType / Tarantool will error if wrong.
-        $value = $this->normalizeValueForWrite($column, $value);
-
-        // STRICT: No fallback. If index doesn't exist, throw here, not in Tarantool.
-        $this->assertIndexExists($column);
-        $this->assertKeyType($column, $value);
-
-        // STRICT ORDERING: orderBy must be same index as where() for normal select.
-        // Tarantool can only order by the index used for select.
-        if ($this->orderBy !== null && $this->orderBy !== $column) {
+        // 3. Validate orderBy: same column, asc or desc only.
+        $orderColumn = $this->orderBy !== null ? $this->unqualifiedColumn($this->orderBy) : null;
+        $orderDir = $this->orderBy !== null ? strtolower($this->orderDirection) : null;
+        if ($orderColumn !== null && $orderColumn !== $column) {
             throw new \RuntimeException(
-                "Tarantool strict standard enforced: orderBy('{$this->orderBy}') must match where() index '{$column}' on '{$this->table}'. " .
-                "Tarantool can only order by the index used for select. " .
-                "Use a procedure if you need to order by a different field: " .
-                "Model::call('procedure')->where([...])->orderBy('{$this->orderBy}', '{$this->orderDirection}')->get()."
+                "Tarantool orderBy() must match where() column. Got where [{$column}] and orderBy [{$orderColumn}]."
             );
         }
 
-        $isPrimary = ($column === $this->primaryKey);
-
-        // Initialize criteria base - strictly on the requested index
-        $criteria = $isPrimary 
-            ? Criteria::key([$value]) 
-            : Criteria::index($column)->andKey([$value]);
-
-        // MISMATCHED 4: filter is right, order is wrong in Tarantool.
-        // Tarantool only has EQ, REQ, GT, GE, LT, LE. GT/GE are asc, LT/LE are desc.
-        // > + desc, >= + desc, < + asc, <= + asc have no single iterator for both filter and order.
-        // For those 4: fetch all with filter iterator, array_reverse() in PHP, return all.
-        // Slicing those 4 with explicit limit()/offset() is unsupported and throws,
-        // because offset would skip from the wrong end. first() is allowed, it sets limit = 1 internally.
-        $needsReverse = (
-            ($operator === '>' && $this->orderDirection === 'desc') ||
-            ($operator === '>=' && $this->orderDirection === 'desc') ||
-            ($operator === '<' && $this->orderDirection === 'asc') ||
-            ($operator === '<=' && $this->orderDirection === 'asc')
+        // 4. Mismatched 4: range direction opposite to order direction.
+        $isMismatched = ($orderDir !== null) && (
+            ($operator === '>' && $orderDir === 'desc') ||
+            ($operator === '>=' && $orderDir === 'desc') ||
+            ($operator === '<' && $orderDir === 'asc') ||
+            ($operator === '<=' && $orderDir === 'asc')
         );
+        $hasSlicing = $this->limit !== null || $this->offset !== null;
+        if ($isMismatched && $hasSlicing && ! $this->isFirstCall) {
+            throw new \RuntimeException(
+                "Tarantool unsupported: mismatched range [{$operator}] + order [{$orderDir}] with limit() or offset() is unsupported to slice. " .
+                'Use matched order, or fetch without slicing and slice in PHP.'
+            );
+        }
 
-        if ($needsReverse) {
-            if ($this->hasExplicitLimit || $this->hasExplicitOffset) {
-                throw new \RuntimeException(
-                    "Tarantool strict standard enforced: {$operator} + {$this->orderDirection} with limit()/offset() is unsupported to slice. " .
-                    "Tarantool iterator gives correct rows but wrong order, and offset would skip from the wrong end. " .
-                    "Fetch all without limit/offset and slice in PHP, or use a procedure: " .
-                    "Model::call('procedure')->where(['{$column}' => ['{$operator}' => \$value]])->orderBy('{$column}', '{$this->orderDirection}')->get()."
-                );
-            }
+        // 5. Default limit: exact on primary = 1, everything else = 1000.
+        $effectiveLimit = $this->limit;
+        if ($effectiveLimit === null) {
+            $effectiveLimit = ($operator === '=' && $column === $this->primaryKey) ? 1 : 1000;
+        }
+        $effectiveOffset = $this->offset ?? 0;
 
+        // 6. Build criteria.
+        $this->assertIndexExists($column);
+        $indexName = ($column === $this->primaryKey) ? 'primary' : $column;
+        $normalized = $this->normalizeValueForWrite($column, $value);
+        $this->assertKeyType($column, $normalized);
+
+        $client = $this->connection->getTarantoolClient();
+        $space = $client->getSpace($this->table);
+
+        // FIX: use the instance "and*" methods. Criteria::index()/limit()/offset()
+        // are static factories, so chaining them on an instance drops the key.
+        $criteria = Criteria::key([$normalized])
+            ->andIndex($indexName)
+            ->andLimit($effectiveLimit)
+            ->andOffset($effectiveOffset);
+
+        // 7. Mismatched without slicing: fetch with the filter iterator, reverse in PHP.
+        if ($isMismatched) {
             $reverseCriteria = match ($operator) {
-                '>'  => $criteria->andGtIterator(),
+                '>' => $criteria->andGtIterator(),
                 '>=' => $criteria->andGeIterator(),
-                '<'  => $criteria->andLtIterator(),
+                '<' => $criteria->andLtIterator(),
                 '<=' => $criteria->andLeIterator(),
+                default => $criteria->andEqIterator(),
             };
-            $reverseCriteria = $reverseCriteria->andLimit(1000);
+            $reverseCriteria = $reverseCriteria->andLimit(1000)->andOffset(0);
 
             $result = $space->select($reverseCriteria);
 
-            $reversed = [];
+            $rows = [];
             foreach ($result as $tuple) {
-                $reversed[] = $this->tupleToRow((array) $tuple);
+                $rows[] = $this->newRecordFromRow($tuple);
             }
-
-            return array_reverse($reversed);
+            // FIX: reverse first, then take the first row for first().
+            $rows = array_reverse($rows);
+            if ($this->isFirstCall) {
+                $rows = array_slice($rows, 0, 1);
+            }
+            // Normal path returns a plain array (call() path returns a Collection).
+            return $rows;
         }
 
-        // DIRECT 6: single select gives correct filter and correct order.
-        // = + asc = EQ, = + desc = REQ
-        // > + asc = GT, >= + asc = GE
-        // < + desc = LT, <= + desc = LE
-        if ($this->orderDirection === 'desc') {
+        // 8. Matched: = + asc = EQ, = + desc = REQ, > GT, >= GE, < LT, <= LE
+        if ($orderDir === 'desc') {
             $criteria = match ($operator) {
-                '<'  => $criteria->andLtIterator(),
+                '<' => $criteria->andLtIterator(),
                 '<=' => $criteria->andLeIterator(),
                 default => $criteria->andReqIterator(),
             };
         } else {
             $criteria = match ($operator) {
-                '>'  => $criteria->andGtIterator(),
+                '>' => $criteria->andGtIterator(),
                 '>=' => $criteria->andGeIterator(),
-                default => $criteria,
+                '<' => $criteria->andLtIterator(),
+                '<=' => $criteria->andLeIterator(),
+                default => $criteria->andEqIterator(),
             };
         }
 
-        // Limit: exact = 1 by default (first() safety), range = 1000 by default
-        // first() already set limit = 1 before calling get(), so first() + range still returns 1.
-        $isRange = in_array($operator, ['>', '>=', '<', '<='], true);
-        $effectiveLimit = $this->limit ?? ($isRange ? 1000 : 1);
-        $criteria = $criteria->andLimit($effectiveLimit);
-
-        // Apply offset if specified - works with both asc and desc because
-        // offset is applied on the (possibly reversed) iterator server-side.
-        if ($this->offset !== null) {
-            $criteria = $criteria->andOffset($this->offset);
-        }
-
         $result = $space->select($criteria);
-
+        $models = [];
         foreach ($result as $tuple) {
-            $rows[] = $this->tupleToRow((array) $tuple);
+            $models[] = $this->newRecordFromRow($tuple);
         }
 
-        return $rows;
+        // Normal path returns a plain array (call() path returns a Collection).
+        return $models;
     }
 
     /**
-     * Pick the stored procedure, like on() picks the connection.
-     * Does NOT execute. Chain where() after it, then first() / get() / update().
-     * Model::call('find_closest')->where([...])->first()
-     * Model::on('tarantool')->call('find_closest')->where([...])->first()
+     * Internal batch fetch for relations only. Not reachable via where().
+     * Column is allowlisted against $schema and the index is checked first.
+     * Uses the same select path that where()->get() uses, once per key.
      */
 
-    # TODO: can remove schema introspection error?
+    public function getByKeys(string $column, array $keys): \Illuminate\Support\Collection
+    {
+        $column = $this->unqualifiedColumn($column);
+        if (! in_array($column, $this->schema, true)) {
+            throw new \RuntimeException("Column [{$column}] is not in schema for [{$this->table}].");
+        }
+        $keys = array_values(array_filter($keys, fn ($k) => $k !== null));
+        if ($keys === []) return collect([]);
+        $keys = array_values(array_unique($keys));
+        $normalized = [];
+        foreach ($keys as $k) $normalized[] = $this->normalizeValueForWrite($column, $k);
+        $indexName = ($column === $this->primaryKey) ? 'primary' : $column;
+        $this->assertIndexExists($column);
+        $space = $this->connection->getTarantoolClient()->getSpace($this->table);
+        $models = [];
+        foreach ($normalized as $key) {
+            $criteria = Criteria::key([$key])
+                ->andIndex($indexName)
+                ->andEqIterator()
+                ->andLimit(1000);
+            foreach ($space->select($criteria) as $tuple) {
+                $models[] = $this->newRecordFromRow($tuple);
+            }
+        }
+        return collect($models);
+    }
+
+    public function hydrate(array $items): \Illuminate\Database\Eloquent\Collection
+    {
+        $models = [];
+
+        foreach ($items as $attributes) {
+            $model = $this->getModel()->newInstance([], true);
+
+            if (is_array($attributes) && $attributes !== [] && array_is_list($attributes)) {
+                $assoc = [];
+                foreach ($this->schema as $i => $col) {
+                    $assoc[$col] = $attributes[$i] ?? null;
+                }
+                $attributes = $assoc;
+            }
+
+            $model->setRawAttributes((array) $attributes, true);
+            $model->exists = true;
+
+            if (property_exists($model, 'tarantoolFromBuilder')) {
+                $model->tarantoolFromBuilder = true;
+            }
+
+            $models[] = $model;
+        }
+
+        return $this->getModel()->newCollection($models);
+    }
+
+    /**
+     * Pick the stored procedure. Does NOT execute. Chain where() after it.
+     */
     public function call(string $procedure)
     {
-        if (!preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $procedure)) {
+        if (! preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $procedure)) {
             throw new \InvalidArgumentException("Invalid procedure name: {$procedure}");
         }
 
@@ -1062,10 +1119,9 @@ class Builder
     }
 
     /**
-     * Validate that a procedure has the expected number of map params.
+     * Validate that a procedure has the expected number of params.
      * Read (first/get): 1 map -> function(params)
      * Write (update): 2 maps -> function(search, updates)
-     * Errors out if user implemented their own procedure in the wrong format.
      */
     protected function validateProcedure(string $procedure, int $expectedParams): void
     {
@@ -1080,13 +1136,7 @@ class Builder
                 return;
             }
             if ($actual !== $expectedParams) {
-                throw new \RuntimeException(
-                    "Stored procedure '{$procedure}' is in the wrong format. " .
-                    "Expected {$expectedParams} param(s) but it was defined with {$actual}. " .
-                    ($expectedParams === 1
-                        ? "For call->where->first() / get(), use: function(params)"
-                        : "For call->where->update(), use: function(search, updates)")
-                );
+                throw new \RuntimeException($this->wrongProcedureFormatMessage($procedure, $expectedParams, $actual));
             }
             return;
         }
@@ -1104,7 +1154,6 @@ class Builder
                 end
             end
             -- 2. Stored function via box.schema.func.create({body=...})
-            -- Body is in _func space, parse function(params) from it
             local t = box.space._func.index.name:get(name)
             if t == nil then return {exists = false} end
             local body = t[6] or t.body
@@ -1122,7 +1171,7 @@ class Builder
         $data = [];
         if (is_array($info)) {
             $data = $info[0] ?? $info;
-            if (!is_array($data)) {
+            if (! is_array($data)) {
                 $data = [];
             }
         }
@@ -1131,13 +1180,13 @@ class Builder
             throw new \RuntimeException("Stored procedure '{$procedure}' does not exist.");
         }
 
-        if (!empty($data['unknown'])) {
+        if (! empty($data['unknown'])) {
             self::$procedureSignatureCache[$procedure] = ['unknown' => true];
             return;
         }
 
         $actual = (int) ($data['nparams'] ?? 0);
-        $isVararg = !empty($data['isvararg']);
+        $isVararg = ! empty($data['isvararg']);
         self::$procedureSignatureCache[$procedure] = ['nparams' => $actual, 'isvararg' => $isVararg];
 
         if ($isVararg) {
@@ -1145,20 +1194,23 @@ class Builder
         }
 
         if ($actual !== $expectedParams) {
-            throw new \RuntimeException(
-                "Stored procedure '{$procedure}' is in the wrong format. " .
-                "Expected {$expectedParams} param(s) but it was defined with {$actual}. " .
-                ($expectedParams === 1
-                    ? "For call->where->first() / get(), use: function(params)"
-                    : "For call->where->update(), use: function(search, updates)")
-            );
+            throw new \RuntimeException($this->wrongProcedureFormatMessage($procedure, $expectedParams, $actual));
         }
+    }
+
+    protected function wrongProcedureFormatMessage(string $procedure, int $expected, int $actual): string
+    {
+        return "Stored procedure '{$procedure}' is in the wrong format. " .
+            "Expected {$expected} param(s) but it was defined with {$actual}. " .
+            ($expected === 1
+                ? "For call->where->first() / get(), use: function(params)"
+                : "For call->where->update(), use: function(search, updates)");
     }
 
     /**
      * Execute a strict exact-match update.
-     * If call() was used: search+update procedure, 2 maps, returns ReadOnlyRecord|null.
-     * Otherwise: per-tuple update, returns bool.
+     * If call() was used: search+update procedure, 2 maps, returns record|null.
+     * Otherwise: per-tuple update by primary key, returns bool.
      */
     public function update(array $values): mixed
     {
@@ -1166,7 +1218,7 @@ class Builder
         if ($this->procedure !== null) {
             $this->validateProcedure($this->procedure, 2);
 
-            if (!$this->whereCalled) {
+            if (! $this->whereCalled) {
                 throw new \RuntimeException(
                     "Tarantool strict standard enforced: call() requires where() after it. " .
                     "Use Model::call('procedure')->where([...])->update([...])"
@@ -1179,32 +1231,31 @@ class Builder
 
             $searchParams = [];
             foreach ($this->wheres as $column => $cond) {
-                $value = is_array($cond) ? $cond['value'] : $cond;
-                $operator = is_array($cond) ? ($cond['operator'] ?? '=') : '=';
+                $value = $cond['value'];
+                $operator = $cond['operator'] ?? '=';
                 if (! is_array($value)) {
-                    $value = $this->normalizeValueForWrite($column, $value);
+                    $value = $this->normalizeValueForWrite((string) $column, $value);
                 }
                 $searchParams[$column] = $operator !== '=' ? [$operator => $value] : $value;
             }
 
             foreach ($values as $field => $v) {
-                $values[$field] = $this->normalizeValueForWrite($field, $v);
+                $values[$field] = $this->normalizeValueForWrite((string) $field, $v);
             }
 
             $client = $this->connection->getTarantoolClient();
             $response = $client->call($this->procedure, $searchParams, $values);
 
-            if (!is_array($response) || $response === []) {
-                return null; // not found, allowed
+            if (! is_array($response) || $response === []) {
+                return null;
             }
 
-            // Must be just the map: [map] or map
             $row = array_is_list($response) ? ($response[0] ?? null) : $response;
 
             if ($row === null) {
                 return null;
             }
-            if (!is_array($row)) {
+            if (! is_array($row)) {
                 throw new \RuntimeException(
                     "Stored procedure '{$this->procedure}' must return just the map, e.g. {id=1, name='James', status='inactive'}. " .
                     "Got non-array return."
@@ -1217,16 +1268,7 @@ class Builder
                     "Do not: return space:update(...)"
                 );
             }
-            if (count($response) > 1 && array_is_list($response)) {
-                throw new \RuntimeException(
-                    "Stored procedure '{$this->procedure}' must return just the map, not multiple rows. " .
-                    "Update returns 1 record."
-                );
-            }
 
-            foreach ($row as $field => $v) {
-                $row[$field] = $this->normalizeValueForRead((string) $field, $v);
-            }
             return $this->newRecordFromRow($row);
         }
 
@@ -1246,17 +1288,15 @@ class Builder
 
         $column = array_key_first($this->wheres);
         $condition = $this->wheres[$column];
-        $operator = is_array($condition) ? $condition['operator'] : '=';
-        $value = is_array($condition) ? $condition['value'] : $condition;
+        $operator = $condition['operator'];
+        $whereValue = $condition['value'];
 
-        // Intentional error stays here: space:update is per-tuple, no bulk update
-        if (is_array($value)) {
+        if (is_array($whereValue)) {
             throw new \RuntimeException(
                 "Tarantool strict standard enforced: Multi-ID / array-based lookups are strictly prohibited to prevent non-contiguous iteration."
             );
         }
 
-        // STRICTNESS: Updates can only be performed using exact-match equality (=)
         if ($operator !== '=') {
             throw new \RuntimeException(
                 "Tarantool strict standard enforced: Updates can only be performed using exact-match equality (=). " .
@@ -1265,16 +1305,15 @@ class Builder
         }
 
         $rawPk = $this->wheres[$this->primaryKey] ?? null;
-        $_pk = is_array($rawPk) ? $rawPk['value'] : $rawPk;
+        $_pk = $rawPk['value'] ?? null;
 
-        if (!$_pk) {
+        if (! $_pk) {
             throw new \RuntimeException(
                 "Tarantool update() requires an explicit primary key '{$this->primaryKey}' defined in the where clause. " .
                 "Example: User::where(['id' => \$id])->update([...])"
             );
         }
 
-        // Ensure primary key is explicitly cast to integer to satisfy Tarantool's 'unsigned' index type
         $_pk = (int) $_pk;
 
         $space = $this->connection->getTarantoolClient()->getSpace($this->table);
@@ -1287,7 +1326,7 @@ class Builder
                 throw new \InvalidArgumentException("Field '{$fieldName}' not found in explicit schema for table '{$this->table}'.");
             }
 
-            if (!$operations) {
+            if (! $operations) {
                 $operations = Operations::set($index, $value);
             } else {
                 $operations = $operations->andSet($index, $value);
@@ -1304,9 +1343,10 @@ class Builder
     public function paginate(...$parameters)
     {
         throw new \BadMethodCallException(
-            "Tarantool strict standard enforced: paginate() is not supported under  zero-introspection NoSQL architecture."
+            "Tarantool strict standard enforced: paginate() is not supported under zero-introspection NoSQL architecture."
         );
     }
+
     /**
      * Insert a new record using positional schema mapping.
      */
@@ -1320,17 +1360,25 @@ class Builder
         }
 
         $response = $space->insert($tuple);
-        $responseData = is_object($response) && method_exists($response, 'getData') 
-            ? $response->getData() 
-            : (is_array($response) ? $response : [$tuple]);
 
-        $insertedTuple = (array) ($responseData[0] ?? $tuple);
+        // FIX: Space::insert() returns the inserted tuple itself ([1, 'a', ...]),
+        // not a list of tuples. Support both shapes.
+        if (is_object($response) && method_exists($response, 'getData')) {
+            $response = $response->getData();
+        }
+        if (is_array($response) && isset($response[0]) && is_array($response[0])) {
+            $insertedTuple = $response[0];
+        } elseif (is_array($response) && $response !== []) {
+            $insertedTuple = $response;
+        } else {
+            $insertedTuple = $tuple;
+        }
 
         return $this->tupleToRow($insertedTuple);
     }
 
     /**
-     * Delete a record directly using its primary key (runtime execution guard).
+     * Delete a record directly using its primary key.
      * If call() was used: procedure delete, 1 map.
      */
     public function delete()
@@ -1339,7 +1387,7 @@ class Builder
         if ($this->procedure !== null) {
             $this->validateProcedure($this->procedure, 1);
 
-            if (!$this->whereCalled) {
+            if (! $this->whereCalled) {
                 throw new \RuntimeException(
                     "Tarantool strict standard enforced: call() requires where() after it. " .
                     "Use Model::call('procedure')->where([...])->delete()"
@@ -1348,31 +1396,25 @@ class Builder
 
             $params = [];
             foreach ($this->wheres as $column => $cond) {
-                $value = is_array($cond) ? $cond['value'] : $cond;
-                $operator = is_array($cond) ? ($cond['operator'] ?? '=') : '=';
+                $value = $cond['value'];
+                $operator = $cond['operator'] ?? '=';
                 if (! is_array($value)) {
-                    $value = $this->normalizeValueForWrite($column, $value);
+                    $value = $this->normalizeValueForWrite((string) $column, $value);
                 }
-                // Range: send ['>=' => 300], so Lua check_value() sees the operator.
-                // Exact: send scalar. Array param like declined_ids=[5,6]: send array as-is.
                 $params[$column] = $operator !== '=' ? [$operator => $value] : $value;
             }
 
             $client = $this->connection->getTarantoolClient();
             $response = $client->call($this->procedure, $params);
 
-            if (!is_array($response) || $response === []) {
+            if (! is_array($response) || $response === []) {
                 return null;
             }
             $row = array_is_list($response) ? $response[0] : $response;
-            if (!is_array($row)) return $row;
-            foreach ($row as $field => $v) {
-                $row[$field] = $this->normalizeValueForRead((string) $field, $v);
-            }
+            if (! is_array($row)) return $row;
             return $this->newRecordFromRow($row);
         }
 
-        // 1. Prevent unbounded deletes (blanket table wipes)
         if (empty($this->wheres)) {
             throw new \RuntimeException(
                 "Tarantool strict standard enforced: Unbounded deletes are strictly prohibited. " .
@@ -1380,14 +1422,10 @@ class Builder
             );
         }
 
-        // 2. Extract and validate the primary key from the where clauses
-        // FIXED: wheres is keyed by column: ['id' => ['value' => ..., 'operator' => ...]]
-        // Use $this->primaryKey, not hardcoded 'id'
         $rawPk = $this->wheres[$this->primaryKey] ?? null;
-        $operator = is_array($rawPk) ? ($rawPk['operator'] ?? '=') : '=';
-        $_pk = is_array($rawPk) ? ($rawPk['value'] ?? null) : $rawPk;
+        $operator = $rawPk['operator'] ?? '=';
+        $_pk = $rawPk['value'] ?? null;
 
-        // Intentional error stays here: delete is per-tuple, no bulk delete
         if (is_array($_pk)) {
             throw new \RuntimeException(
                 "Tarantool strict standard enforced: Multi-ID / array-based lookups are strictly prohibited to prevent non-contiguous iteration."
@@ -1406,8 +1444,6 @@ class Builder
             );
         }
 
-        // Ensure primary key is explicitly cast to integer to satisfy Tarantool's 'unsigned' index type
-        // Same as update()
         $_pk = (int) $_pk;
 
         $space = $this->connection->getTarantoolClient()->getSpace($this->table);
@@ -1417,12 +1453,25 @@ class Builder
 
     /**
      * Create the return record.
-     * When called via Model, return the Eloquent entity, otherwise ReadOnlyRecord.
-     * Uses setRawAttributes so Model::__set is not triggered during hydration.
-     * exists and wasRecentlyCreated are public properties on BaseModel, so they bypass __set.
+     * Accepts either an associative row (procedures) or a positional tuple (select/evaluate),
+     * which is mapped through the explicit schema.
+     * Values go through normalizeValueForRead so Decimal -> string, datetime -> DateTimeImmutable.
      */
     protected function newRecordFromRow(array $row): mixed
     {
+        // FIX: select() returns positional tuples. Map them through the schema.
+        if ($row !== [] && array_is_list($row) && $this->schema !== []) {
+            $assoc = [];
+            foreach ($this->schema as $i => $col) {
+                $assoc[$col] = $row[$i] ?? null;
+            }
+            $row = $assoc;
+        }
+
+        foreach ($row as $field => $v) {
+            $row[$field] = $this->normalizeValueForRead((string) $field, $v);
+        }
+
         if ($this->modelClass !== null && class_exists($this->modelClass)) {
             $instance = new $this->modelClass;
             if ($instance instanceof \Illuminate\Database\Eloquent\Model) {
@@ -1439,19 +1488,18 @@ class Builder
     }
 
     /**
-     * Convert a raw numerical Tarantool tuple back into an associative array.
+     * Convert a raw numerical Tarantool tuple back into a record.
      */
     protected function tupleToRow(array $tuple): mixed
     {
         $row = [];
         foreach ($tuple as $index => $value) {
-            if (!isset($this->schema[$index])) {
+            if (! isset($this->schema[$index])) {
                 throw new \OutOfBoundsException(
                     "Tarantool tuple index [{$index}] in table '{$this->table}' has no matching schema field name."
                 );
             }
-            $field = $this->schema[$index];
-            $row[$field] = $this->normalizeValueForRead($field, $value);
+            $row[$this->schema[$index]] = $value;
         }
 
         return $this->newRecordFromRow($row);

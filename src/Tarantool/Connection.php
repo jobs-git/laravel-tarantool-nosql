@@ -41,7 +41,14 @@ class Connection extends BaseConnection
 
     public function evaluate(string $expression, array $parameters = [])
     {
-        return $this->client->evaluate($expression, ...$parameters);
+        $result = $this->client->evaluate($expression, ...$parameters);
+
+        if (method_exists($this->client, 'flushSpaces')
+            && preg_match('/space.*(create|drop)/i', $expression)) {
+            $this->client->flushSpaces();
+        }
+
+        return $result;
     }
 
     public function getPdo() { return null; }

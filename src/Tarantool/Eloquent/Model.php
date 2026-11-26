@@ -10,14 +10,25 @@ use Illuminate\Support\Facades\DB;
 use Tarantool\Nosql\Connection;
 use Tarantool\Nosql\Query\Builder;
 use Tarantool\Nosql\ReadOnlyRecord;
+use Tarantool\Nosql\Relations\BelongsTo;
+use Tarantool\Nosql\Relations\BelongsToMany;
+use Tarantool\Nosql\Relations\HasMany;
+use Tarantool\Nosql\Relations\HasManyThrough;
+use Tarantool\Nosql\Relations\HasOne;
+use Tarantool\Nosql\Relations\HasOneThrough;
+use Tarantool\Nosql\Relations\MorphMany;
+use Tarantool\Nosql\Relations\MorphOne;
+use Tarantool\Nosql\Relations\MorphTo;
 use Throwable;
+use Carbon\Carbon;
+use Carbon\CarbonInterface;
 
 abstract class Model extends BaseModel
 {
     protected bool $tarantoolFromBuilder = false;
     /**
      * Normalize string 'null' representations from Tarantool tuples.
-     * 
+     *
      * @param string $key
      * @return mixed|null
      */
@@ -49,10 +60,10 @@ abstract class Model extends BaseModel
 
         $instance = new static();
 
-        // 1. Dynamically resolve connection name from model property, 
+        // 1. Dynamically resolve connection name from model property,
         //    runtime override, or fallback to 'tarantool'
-        $connectionName = property_exists($instance, 'connection') && $instance->connection 
-            ? $instance->connection 
+        $connectionName = property_exists($instance, 'connection') && $instance->connection
+            ? $instance->connection
             : (static::$connection ?? 'tarantool');
 
         // 2. Get the connection configuration safely
@@ -68,7 +79,7 @@ abstract class Model extends BaseModel
             $unprefixedTable = str_starts_with($table, $prefixString) ? substr($table, strlen($prefixString)) : $table;
             $spaceName = "{$prefixString}{$unprefixedTable}";
         }
-        
+
         $connection = static::resolveTarantoolConnection($connectionName);
 
         $builder = new Builder(
@@ -89,6 +100,7 @@ abstract class Model extends BaseModel
     {
         $this->tarantoolFromBuilder = $value;
     }
+
     /**
      * Override BaseModel::on() so it returns our Query Builder,
      * not Laravel's Eloquent Builder. Otherwise on()->call() fails.
@@ -150,6 +162,176 @@ abstract class Model extends BaseModel
         $builder->withCasts($instance->getCasts());
 
         return $builder;
+    }
+
+    /**
+     * Single place that builds a Tarantool Builder for relations.
+     * Same prefix + connection + casts logic as __callStatic / on().
+     * Relations call newQuery(), not __callStatic / on().
+     * Without this, newQuery() returns SQL Builder -> prepare() on null.
+     */
+    public function newTarantoolBuilder(): Builder
+    {
+        static::validateTarantoolConfig();
+
+        $connectionName = property_exists($this, 'connection') && $this->connection
+            ? $this->connection
+            : (static::$connection ?? 'tarantool');
+
+        $config = config("database.connections.{$connectionName}", []);
+        $dbPrefix = $config['database'] ?? null;
+
+        $table = $this->getTable();
+        $spaceName = $table;
+        if ($dbPrefix) {
+            $prefixString = "{$dbPrefix}_";
+            $unprefixed = str_starts_with($table, $prefixString) ? substr($table, strlen($prefixString)) : $table;
+            $spaceName = "{$prefixString}{$unprefixed}";
+        }
+
+        $connection = static::resolveTarantoolConnection($connectionName);
+
+        $builder = new Builder(
+            $connection,
+            $spaceName,
+            $this->getKeyName(),
+            $this->schema ?? [],
+            static::class
+        );
+
+        $builder->withCasts($this->getCasts());
+
+        return $builder;
+    }
+
+    protected function asDateTime($value)
+    {
+        if ($value instanceof CarbonInterface) {
+            return Carbon::instance($value);
+        }
+
+        if ($value instanceof \DateTimeInterface) {
+            return Carbon::instance($value);
+        }
+
+        return Carbon::parse($value);
+    }
+
+    public static function hydrate(array $items)
+    {
+        $instance = new static;
+        $models = [];
+        foreach ($items as $attributes) {
+            $model = new static;
+            if (is_array($attributes) && $attributes !== [] && array_is_list($attributes)) {
+                $assoc = [];
+                foreach (($model->schema ?? []) as $i => $col) {
+                    $assoc[$col] = $attributes[$i] ?? null;
+                }
+                $attributes = $assoc;
+            }
+            $model->setRawAttributes((array) $attributes, true);
+            $model->exists = true;
+            // FIXED: hydrate is Laravel in-memory, not a Tarantool read.
+            // Leave tarantoolFromBuilder false so getAttributeValue falls
+            // through to parent -> castAttribute -> asDateTime -> Carbon.
+            // Builder::get() sets it true, so where()->first() returns
+            // DateTimeImmutable. Same model, same cast, two paths.
+            $model->tarantoolFromBuilder = false;
+            $models[] = $model;
+        }
+        return $instance->newCollection($models);
+    }
+
+    // FIXED: remove the _at inference. Do not infer datetime from a column
+    // name. A column named created_at can be unsigned in Tarantool, and
+    // inferring datetime makes Builder throw for int 100 in Range tests
+    // and makes the no-cast int test throw InvalidArgumentException
+    // instead of letting Tarantool throw RequestFailed.
+    public function getCasts()
+    {
+        return parent::getCasts();
+    }
+    public function newQuery()
+    {
+        return $this->newTarantoolBuilder();
+    }
+
+    public function newModelQuery()
+    {
+        return $this->newTarantoolBuilder();
+    }
+
+    protected function newBelongsTo($query, $child, $foreignKey, $ownerKey, $relation)
+    {
+        if ($query instanceof Builder) {
+            return new BelongsTo($query, $child, $foreignKey, $ownerKey, $relation);
+        }
+        return parent::newBelongsTo($query, $child, $foreignKey, $ownerKey, $relation);
+    }
+
+    protected function newHasOne($query, $parent, $foreignKey, $localKey)
+    {
+        if ($query instanceof Builder) {
+            return new HasOne($query, $parent, $foreignKey, $localKey);
+        }
+        return parent::newHasOne($query, $parent, $foreignKey, $localKey);
+    }
+
+    protected function newHasMany($query, $parent, $foreignKey, $localKey)
+    {
+        if ($query instanceof Builder) {
+            return new HasMany($query, $parent, $foreignKey, $localKey);
+        }
+        return parent::newHasMany($query, $parent, $foreignKey, $localKey);
+    }
+
+    protected function newBelongsToMany($query, $parent, $table, $foreignPivotKey, $relatedPivotKey, $parentKey, $relatedKey, $relationName = null)
+    {
+        if ($query instanceof Builder) {
+            return new BelongsToMany($query, $parent, $table, $foreignPivotKey, $relatedPivotKey, $parentKey, $relatedKey, $relationName);
+        }
+        return parent::newBelongsToMany($query, $parent, $table, $foreignPivotKey, $relatedPivotKey, $parentKey, $relatedKey, $relationName);
+    }
+
+    protected function newMorphTo($query, $parent, $foreignKey, $ownerKey, $type, $relation)
+    {
+        if ($query instanceof Builder) {
+            return new MorphTo($query, $parent, $foreignKey, $ownerKey, $type, $relation);
+        }
+        return parent::newMorphTo($query, $parent, $foreignKey, $ownerKey, $type, $relation);
+    }
+
+    protected function newMorphOne($query, $parent, $type, $id, $localKey)
+    {
+        if ($query instanceof Builder) {
+            return new MorphOne($query, $parent, $type, $id, $localKey);
+        }
+        return parent::newMorphOne($query, $parent, $type, $id, $localKey);
+    }
+
+    protected function newMorphMany($query, $parent, $type, $id, $localKey)
+    {
+        if ($query instanceof Builder) {
+            return new MorphMany($query, $parent, $type, $id, $localKey);
+        }
+        return parent::newMorphMany($query, $parent, $type, $id, $localKey);
+    }
+
+    protected function newHasOneThrough($query, $parent, $throughParent, $firstKey, $secondKey, $localKey, $localThroughKey)
+    {
+        if ($query instanceof Builder) {
+            return new HasOneThrough($query, $parent, $throughParent, $firstKey, $secondKey, $localKey, $localThroughKey);
+        }
+        return parent::newHasOneThrough($query, $parent, $throughParent, $firstKey, $secondKey, $localKey, $localThroughKey);
+    }
+
+    protected function newHasManyThrough($query, $parent, $throughParent, $firstKey, $secondKey, $localKey, $localThroughKey)
+    {
+        if ($query instanceof Builder) {
+            return new HasManyThrough($query, $parent, $throughParent, $firstKey, $secondKey, $localKey, $localThroughKey);
+        }
+        return parent::newHasManyThrough($query, $parent, $throughParent, $firstKey, $secondKey, $localKey, $localThroughKey);
     }
 
     /**
@@ -265,7 +447,7 @@ abstract class Model extends BaseModel
     {
         return static::resolveTarantoolConnection('tarantool')->evaluate($expression);
     }
-    
+
     /**
      * Enforce Model Instance Immutability: Block $user->save()
      */
@@ -312,8 +494,8 @@ abstract class Model extends BaseModel
         $usesSoftDeletes = in_array(SoftDeletes::class, class_uses_recursive($instance), true);
 
         if ($usesSoftDeletes) {
-            $deletedAtColumn = method_exists($instance, 'getDeletedAtColumn') 
-                ? $instance->getDeletedAtColumn() 
+            $deletedAtColumn = method_exists($instance, 'getDeletedAtColumn')
+                ? $instance->getDeletedAtColumn()
                 : 'deleted_at';
 
             if (!in_array($deletedAtColumn, $instance->schema, true)) {
@@ -401,42 +583,43 @@ abstract class Model extends BaseModel
         if (isset($casts[$key])) {
             $c = trim((string) $casts[$key]);
             $pos = strpos($c, ':');
-            if ($pos !== false) {
-                $c = substr($c, 0, $pos);
-            }
+            if ($pos !== false) $c = substr($c, 0, $pos);
             $castType = strtolower($c);
         }
-        $isDateCast = in_array($castType, ['datetime', 'immutable_datetime', 'timestamp', 'custom_datetime', 'date', 'immutable_date', 'custom_date'], true);
-        if ($isDateCast && (is_int($raw) || is_float($raw))) {
-            throw new \InvalidArgumentException(
-                "Field '{$key}' with datetime cast expects string or DateTime, got int/float. Int timestamps are not allowed."
-            );
-        }
-        if ($isDateCast && is_string($raw) && $raw !== '' && ctype_digit(trim($raw))) {
-            throw new \InvalidArgumentException(
-                "Field '{$key}' with datetime cast expects string 'Y-m-d H:i:s' or DateTime, got numeric string '{$raw}'. Int timestamps are not allowed."
-            );
+        $isDateCast = in_array($castType, ['datetime','immutable_datetime','timestamp','custom_datetime','date','immutable_date','custom_date'], true);
+
+        // Only throw for int when there is an explicit datetime cast.
+        // No cast means let Tarantool throw RequestFailed, which is what
+        // the no-cast int test expects.
+        if ($isDateCast) {
+            if (is_int($raw) || is_float($raw)) {
+                throw new \InvalidArgumentException("Field '{$key}' with datetime cast expects string or DateTime, got int/float. Int timestamps are not allowed.");
+            }
+            if (is_string($raw) && $raw !== '' && ctype_digit(trim($raw))) {
+                throw new \InvalidArgumentException("Field '{$key}' with datetime cast expects string 'Y-m-d H:i:s' or DateTime, got numeric string '{$raw}'. Int timestamps are not allowed.");
+            }
         }
 
+        if ($this->tarantoolFromBuilder && $castType === 'string') {
+            if ($raw === null) return null;
+            if (is_string($raw) && strtolower(trim($raw)) === 'null') return null;
+            if ($raw instanceof \DateTimeInterface) return $raw->format('Y-m-d H:i:s');
+            return (string) $raw;
+        }
+
+        // FIXED: Tarantool path returns DateTimeImmutable, not Carbon.
+        // This is what where()->first() tests expect at 196, 215, 234, 324, 345.
         if ($this->tarantoolFromBuilder && $isDateCast) {
-            if ($raw === null) {
-                return null;
-            }
-            if (is_string($raw) && strtolower(trim($raw)) === 'null') {
-                return null;
-            }
+            if ($raw === null) return null;
+            if (is_string($raw) && strtolower(trim($raw)) === 'null') return null;
             if ($raw instanceof \DateTimeInterface) {
                 $dt = $raw instanceof \DateTimeImmutable ? $raw : new \DateTimeImmutable($raw->format('Y-m-d H:i:s.u'), $raw->getTimezone() ?: null);
-                if (in_array($castType, ['date', 'immutable_date', 'custom_date'], true)) {
-                    $dt = $dt->setTime(0, 0, 0, 0);
-                }
+                if (in_array($castType, ['date','immutable_date','custom_date'], true)) $dt = $dt->setTime(0, 0, 0, 0);
                 return $dt;
             }
             if (is_string($raw) && $raw !== '') {
                 $dt = new \DateTimeImmutable($raw);
-                if (in_array($castType, ['date', 'immutable_date', 'custom_date'], true)) {
-                    $dt = $dt->setTime(0, 0, 0, 0);
-                }
+                if (in_array($castType, ['date','immutable_date','custom_date'], true)) $dt = $dt->setTime(0, 0, 0, 0);
                 return $dt;
             }
         }
@@ -445,55 +628,12 @@ abstract class Model extends BaseModel
             return $raw instanceof \DateTimeImmutable ? $raw : new \DateTimeImmutable($raw->format('Y-m-d H:i:s.u'), $raw->getTimezone() ?: null);
         }
 
-        if (in_array($castType, ['array', 'json', 'object', 'collection'], true)) {
-            if ($raw === null) {
-                return null;
-            }
-            if (is_array($raw)) {
-                if ($castType === 'object') {
-                    return json_decode((string) json_encode($raw));
-                }
-                if ($castType === 'collection') {
-                    return collect($raw);
-                }
-                return $raw;
-            }
-            if (is_object($raw)) {
-                if ($castType === 'object') {
-                    return json_decode((string) json_encode($raw));
-                }
-                $decoded = json_decode((string) json_encode($raw), true);
-                if ($castType === 'collection') {
-                    return collect(is_array($decoded) ? $decoded : []);
-                }
-                return is_array($decoded) ? $decoded : $raw;
-            }
-        }
-
-        if (is_object($raw)) {
-            $class = strtolower(get_class($raw));
-            if (str_contains($class, 'decimal') && (method_exists($raw, '__toString') || method_exists($raw, 'toString'))) {
-                $this->attributes[$key] = method_exists($raw, '__toString') ? (string) $raw : (string) $raw->toString();
-            }
-        }
-
-        $value = parent::getAttributeValue($key);
-
-        if (is_string($value) && strtolower($value) === 'null') {
-            return null;
-        }
-
-        if (is_object($value)) {
-            $class = strtolower(get_class($value));
-            if (str_contains($class, 'decimal') && (method_exists($value, '__toString') || method_exists($value, 'toString'))) {
-                return method_exists($value, '__toString') ? (string) $value : (string) $value->toString();
-            }
-        }
-
-        return $value;
+        // Not from Tarantool, e.g. hydrate(): fall through to parent.
+        // Parent goes through castAttribute -> asDateTime -> Carbon.
+        return parent::getAttributeValue($key);
     }
 
-        public function castAttribute($key, $value)
+    public function castAttribute($key, $value)
     {
         $casts = $this->getCasts();
         $castType = null;
@@ -504,6 +644,12 @@ abstract class Model extends BaseModel
                 $c = substr($c, 0, $pos);
             }
             $castType = strtolower($c);
+        }
+
+        // FIXED: string cast wins over datetime inference. A DateTime raw
+        // value with a string cast must become a string, not Carbon.
+        if ($castType === 'string' && $value instanceof \DateTimeInterface) {
+            return $value->format('Y-m-d H:i:s');
         }
 
         if (in_array($castType, ['array', 'json', 'object', 'collection'], true)) {
@@ -526,7 +672,7 @@ abstract class Model extends BaseModel
                 if ($castType === 'object') {
                     return json_decode((string) json_encode($value));
                 }
-                $decoded = json_decode((string) json_encode($value), true);
+                $decoded = json_decode(json_encode($value), true);
                 if ($castType === 'collection') {
                     return collect(is_array($decoded) ? $decoded : []);
                 }
