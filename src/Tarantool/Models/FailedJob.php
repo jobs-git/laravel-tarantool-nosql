@@ -1,17 +1,33 @@
 <?php
 
-declare(strict_types=1);
-
 namespace Tarantool\Nosql\Models;
 
-use Tarantool\Nosql\Eloquent\Model as BaseModel;
+use Tarantool\Nosql\Eloquent\Model;
 
-class FailedJob extends BaseModel
+class FailedJob extends Model
 {
     protected $table = 'failed_jobs';
-    protected $primaryKey = 'uuid';
-    protected $keyType = 'string';
-    public $incrementing = false;
+    protected $primaryKey = 'id';
+    public $incrementing = true;
+    protected $keyType = 'int';
     public $timestamps = false;
-    public array $schema = ['uuid', 'connection', 'queue', 'payload', 'exception', 'failed_at'];
+
+    protected $schema = [
+        'id',
+        'uuid',
+        'connection',
+        'queue',
+        'payload',
+        'exception',
+        'failed_at',
+    ];
+
+    protected $fillable = [
+        'uuid',
+        'connection',
+        'queue',
+        'payload',
+        'exception',
+        'failed_at',
+    ];
 }

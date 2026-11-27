@@ -1,6 +1,7 @@
 <?php
 
 use Illuminate\Database\Capsule\Manager as Capsule;
+use Illuminate\Support\Carbon;
 use Tarantool\Nosql\Eloquent\Model;
 use Tarantool\Nosql\Models\FailedJob;
 use Tarantool\Nosql\Models\Job;
@@ -8,9 +9,6 @@ use Tarantool\Nosql\Queue\DatabaseQueue;
 use Tarantool\Nosql\Schema\Blueprint;
 use Tarantool\Nosql\Schema\Schema;
 
-// A Model whose $schema is missing the columns the queue protocol needs.
-// Keep this one - it tests the user-model-is-incomplete error path.
-// It has no shipped fallback, so it must still throw 'missing required column(s)'.
 class TestIncompleteJob extends Model
 {
     protected $table = 'incomplete_jobs';
@@ -21,9 +19,6 @@ class TestIncompleteJob extends Model
     public array $schema = ['id', 'queue'];
 }
 
-// Built the way the queue manager builds it: the manager calls setContainer()
-// in a real app. Without it, later() fails on $this->container->bound('events').
-// No model argument: the queue discovers the shipped Job by fallback for 'jobs'.
 function makeJobQueue(): DatabaseQueue
 {
     $queue = new DatabaseQueue(Capsule::connection(), 'jobs', 'default', 90);
@@ -45,18 +40,19 @@ beforeEach(function () {
         $table->string('queue');
         $table->string('payload');
         $table->integer('attempts');
-        $table->integer('reserved_at')->nullable();
-        $table->integer('available_at');
-        $table->integer('created_at');
+        $table->timestamp('reserved_at')->nullable();
+        $table->timestamp('available_at');
+        $table->timestamp('created_at');
     });
 
     Schema::create('failed_jobs', function (Blueprint $table) {
-        $table->string('uuid')->index();
+        $table->id();
+        $table->string('uuid')->unique();
         $table->string('connection');
-        $table->string('queue');
+        $table->string('queue')->index();
         $table->string('payload');
         $table->string('exception');
-        $table->string('failed_at');
+        $table->timestamp('failed_at');
     });
 });
 
@@ -75,8 +71,8 @@ test('it can insertGetId and return the id', function () {
         'payload' => 'test-payload',
         'attempts' => 0,
         'reserved_at' => null,
-        'available_at' => time(),
-        'created_at' => time(),
+        'available_at' => Carbon::now(),
+        'created_at' => Carbon::now(),
     ]);
 
     expect($id)->toBe(1);
@@ -86,8 +82,8 @@ test('it can insertGetId and return the id', function () {
         'payload' => 'second-payload',
         'attempts' => 0,
         'reserved_at' => null,
-        'available_at' => time(),
-        'created_at' => time(),
+        'available_at' => Carbon::now(),
+        'created_at' => Carbon::now(),
     ]);
 
     expect($id2)->toBe(2);
@@ -101,8 +97,8 @@ test('it can bulk insert jobs', function () {
             'payload' => 'first',
             'attempts' => 0,
             'reserved_at' => null,
-            'available_at' => time(),
-            'created_at' => time(),
+            'available_at' => Carbon::now(),
+            'created_at' => Carbon::now(),
         ],
         [
             'id' => 11,
@@ -110,8 +106,8 @@ test('it can bulk insert jobs', function () {
             'payload' => 'second',
             'attempts' => 0,
             'reserved_at' => null,
-            'available_at' => time(),
-            'created_at' => time(),
+            'available_at' => Carbon::now(),
+            'created_at' => Carbon::now(),
         ],
     ]);
 
@@ -123,7 +119,6 @@ test('it can bulk insert jobs', function () {
 });
 
 test('it can push and pop a job through DatabaseQueue', function () {
-    // No model argument: the queue discovers shipped Job by fallback for 'jobs'.
     $queue = makeJobQueue();
 
     $queue->pushRaw('hello-queue', 'default');
@@ -164,7 +159,6 @@ test('it does not pop a reserved job until the reservation expires', function ()
     $first = $queue->pop('default');
     expect($first)->not->toBeNull();
 
-    // Reserved and not expired: nothing else to pop.
     expect($queue->pop('default'))->toBeNull();
 });
 
@@ -233,6 +227,7 @@ test('it accepts an explicit model instead of discovery', function () {
 
 test('it can insertGetId a failed job with uuid', function () {
     $uuid = '019d1234-5678-4abc-9def-0123456789ab';
+    $now = Carbon::now();
 
     $returned = FailedJob::query()->insertGetId([
         'uuid' => $uuid,
@@ -240,7 +235,7 @@ test('it can insertGetId a failed job with uuid', function () {
         'queue' => 'default',
         'payload' => 'failed-payload',
         'exception' => 'test exception',
-        'failed_at' => date('Y-m-d H:i:s'),
+        'failed_at' => $now,
     ]);
 
     expect($returned)->toBe($uuid);
@@ -248,7 +243,11 @@ test('it can insertGetId a failed job with uuid', function () {
     $found = FailedJob::where(['uuid' => $uuid])->first();
 
     expect($found)->not->toBeNull()
-        ->and($found['payload'])->toBe('failed-payload');
+        ->and($found['id'])->toBe(1)
+        ->and($found['uuid'])->toBe($uuid)
+        ->and($found['payload'])->toBe('failed-payload')
+        ->and($found['failed_at'])->toBeInstanceOf(\DateTimeInterface::class)
+        ->and($found['failed_at']->format('Y-m-d H:i:s'))->toBe($now->format('Y-m-d H:i:s'));
 });
 
 test('it resolves through QueueManager', function () {
@@ -272,8 +271,6 @@ test('it resolves through QueueManager', function () {
 
     $container->instance('db', $resolver);
 
-    // Fake config - Capsule tests have no illuminate/config, and
-    // QueueManager + ModelResolver both call config() / app('config')
     $config = new class([
         'database' => [
             'default' => 'default',
@@ -336,11 +333,8 @@ test('it resolves through QueueManager', function () {
 
     $manager = new \Illuminate\Queue\QueueManager($container);
 
-    // This is what ServiceProvider now does - 0 args, returns a Connector
     $manager->extend('database', fn () => new \Tarantool\Nosql\Queue\DatabaseConnector($resolver));
 
-    // No addConnection() - QueueManager has no such method.
-    // It reads the connection config from app('config') above.
     $queue = $manager->connection('database');
 
     expect($queue)->toBeInstanceOf(\Tarantool\Nosql\Queue\DatabaseQueue::class);
@@ -351,4 +345,54 @@ test('it resolves through QueueManager', function () {
 
     expect($job)->not->toBeNull()
         ->and($job->getRawBody())->toBe('via-manager');
+});
+
+test('it pops a delayed job after its available_at passes', function () {
+    $queue = makeJobQueue();
+
+    $queue->later(3600, 'App\\Jobs\\Later', ['x' => 1], 'default');
+    expect($queue->pop('default'))->toBeNull();
+
+    // No Lua hack - move it via the Builder
+    Job::where(['id' => 1])->update(['available_at' => Carbon::now()->subHour()]);
+
+    $job = $queue->pop('default');
+    expect($job)->not->toBeNull()
+        ->and($job->getRawBody())->toContain('Later');
+});
+
+test('it pops a reserved job again after retry_after expires', function () {
+    $queue = makeJobQueue();
+
+    $queue->pushRaw('reserve-me', 'default');
+    $first = $queue->pop('default');
+    expect($first)->not->toBeNull();
+    expect($queue->pop('default'))->toBeNull();
+
+    // No Lua hack - move it via the Builder
+    Job::where(['id' => 1])->update(['reserved_at' => Carbon::now()->subHour()]);
+
+    $again = $queue->pop('default');
+    expect($again)->not->toBeNull()
+        ->and($again->getRawBody())->toBe('reserve-me');
+});
+
+test('it records a failed job in failed_jobs', function () {
+    $queue = makeJobQueue();
+
+    $queue->pushRaw('will-fail', 'default');
+    $job = $queue->pop('default');
+    expect($job)->not->toBeNull();
+
+    $failer = new \Tarantool\Nosql\Queue\DatabaseFailedJobProvider(
+        new \Tarantool\Nosql\Support\ModelResolver,
+        'failed_jobs'
+    );
+
+    $failer->log('tarantool', 'default', 'will-fail', new \RuntimeException('boom'));
+
+    $failed = FailedJob::where(['queue' => 'default'])->first();
+    expect($failed)->not->toBeNull()
+        ->and($failed['payload'])->toBe('will-fail')
+        ->and($failed['exception'])->toContain('boom');
 });

@@ -6,6 +6,8 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\ServiceProvider as BaseServiceProvider;
 use Tarantool\Nosql\Console\Commands\Migrate;
 use Tarantool\Nosql\Queue\DatabaseConnector;
+use Tarantool\Nosql\Queue\DatabaseFailedJobProvider;
+use Tarantool\Nosql\Support\ModelResolver;
 use Tarantool\Nosql\Validation\DatabasePresenceVerifier;
 
 class ServiceProvider extends BaseServiceProvider
@@ -22,6 +24,29 @@ class ServiceProvider extends BaseServiceProvider
         // Models are auto-discovered; tables with no Tarantool model fall back to the SQL verifier.
         $this->app->extend('validation.presence', function ($verifier, $app) {
             return new DatabasePresenceVerifier($app['db']);
+        });
+
+        // queue.failer is a provider instance, not a manager, so it has no extend() method.
+        // Extend the binding itself. Return the Tarantool failer only when the
+        // failed-jobs connection is Tarantool, otherwise return the original failer.
+        $this->app->extend('queue.failer', function ($failer, $app) {
+            $failed = $app['config']['queue.failed'] ?? [];
+            $connectionName = $failed['database'] ?? $app['config']['database.default'];
+
+            try {
+                $connection = $app['db']->connection($connectionName);
+            } catch (\Throwable $e) {
+                return $failer;
+            }
+
+            if ($connection instanceof Connection) {
+                return new DatabaseFailedJobProvider(
+                    new ModelResolver,
+                    $failed['table'] ?? 'failed_jobs'
+                );
+            }
+
+            return $failer;
         });
     }
 

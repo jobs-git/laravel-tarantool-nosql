@@ -1585,4 +1585,181 @@ class Builder
     {
         return $this->lockForUpdate();
     }
+    public function withCount($relations, $callback = null)
+    {
+        // Tarantool has no sub-query counts - ignore for restoration
+        return $this;
+    }
+
+    public function without($relations)
+    {
+        return $this;
+    }
+
+    public function withAggregate($relations, $column, $function = null)
+    {
+        return $this;
+    }
+    public function whereKey($ids)
+    {
+        $key = 'id';
+
+        if (isset($this->model) && method_exists($this->model, 'getKeyName')) {
+            $key = $this->model->getKeyName();
+        }
+
+        if (! is_array($ids)) {
+            $ids = [$ids];
+        }
+
+        if (count($ids) === 1) {
+            return $this->where([$key => $ids[0]]);
+        }
+
+        // Multiple ids - use whereIn if the builder has it
+        if (method_exists($this, 'whereIn')) {
+            return $this->whereIn($key, $ids);
+        }
+
+        // Fallback: Tarantool where() with array value
+        return $this->where([$key => $ids]);
+    }
+
+    public function whereKeyNot($ids)
+    {
+        $key = 'id';
+
+        if (isset($this->model) && method_exists($this->model, 'getKeyName')) {
+            $key = $this->model->getKeyName();
+        }
+
+        if (! is_array($ids)) {
+            $ids = [$ids];
+        }
+
+        if (count($ids) === 1) {
+            return $this->where([$key => ['!=' => $ids[0]]]);
+        }
+
+        if (method_exists($this, 'whereNotIn')) {
+            return $this->whereNotIn($key, $ids);
+        }
+
+        return $this->where([$key => ['!=' => $ids]]);
+    }
+    public function firstOrFail($columns = ['*'])
+    {
+        $result = $this->first($columns);
+
+        if ($result === null) {
+            throw new \Illuminate\Database\Eloquent\ModelNotFoundException('No item found');
+        }
+
+        if (is_array($result) && isset($this->model)) {
+            return $this->model->newFromBuilder($result);
+        }
+
+        return $result;
+    }
+
+    public function findOrFail($id, $columns = ['*'])
+    {
+        $result = $this->find($id, $columns);
+
+        if ($result === null) {
+            throw new \Illuminate\Database\Eloquent\ModelNotFoundException('No item found');
+        }
+
+        return $result;
+    }
+
+    public function sole($columns = ['*'])
+    {
+        $result = $this->first($columns);
+
+        if ($result === null) {
+            throw new \Illuminate\Database\Eloquent\ModelNotFoundException('No item found');
+        }
+
+        return $result;
+    }
+
+    protected $eagerLoad = [];
+
+    public function getEagerLoads()
+    {
+        return $this->eagerLoad;
+    }
+
+    public function setEagerLoads(array $eagerLoad)
+    {
+        $this->eagerLoad = $eagerLoad;
+
+        return $this;
+    }
+
+    public function with($relations)
+    {
+        if (is_string($relations)) {
+            $relations = [$relations];
+        }
+
+        foreach ($relations as $key => $value) {
+            $name = is_string($key) ? $key : $value;
+            $this->eagerLoad[$name] = $value;
+        }
+
+        return $this;
+    }
+
+    public function newQueryWithoutRelationships()
+    {
+        return $this;
+    }
+    protected $scopes = [];
+
+    public function withGlobalScope($identifier, $scope)
+    {
+        $this->scopes[$identifier] = $scope;
+
+        return $this;
+    }
+
+    public function withGlobalScopes(array $scopes)
+    {
+        foreach ($scopes as $identifier => $scope) {
+            $this->withGlobalScope($identifier, $scope);
+        }
+
+        return $this;
+    }
+
+    public function withoutGlobalScope($scope)
+    {
+        if (is_string($scope)) {
+            unset($this->scopes[$scope]);
+        }
+
+        return $this;
+    }
+
+    public function withoutGlobalScopes($scopes = null)
+    {
+        if ($scopes === null) {
+            $this->scopes = [];
+
+            return $this;
+        }
+
+        foreach ((array) $scopes as $scope) {
+            $this->withoutGlobalScope($scope);
+        }
+
+        return $this;
+    }
+
+    public function getScopes()
+    {
+        return $this->scopes;
+    }
 }

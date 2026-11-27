@@ -2,6 +2,7 @@
 
 namespace Tarantool\Nosql\Queue;
 
+use DateTimeImmutable;
 use Illuminate\Container\Container;
 use Illuminate\Database\ConnectionInterface;
 use Illuminate\Queue\DatabaseQueue as BaseDatabaseQueue;
@@ -23,6 +24,11 @@ use Tarantool\Nosql\Support\ModelResolver;
  *
  * Laravel's own DatabaseQueue relies on PDO transactions and SELECT ... FOR UPDATE.
  * Reservation here runs inside one Lua evaluate(), which is atomic in Tarantool.
+ *
+ * Tarantool difference: reserved_at / available_at / created_at are
+ * `datetime` fields, not unsigned ints. So buildDatabaseRecord() converts
+ * Laravel's int timestamps to DateTimeImmutable, and pop() compares /
+ * writes datetime in Lua, not ints.
  */
 class DatabaseQueue extends BaseDatabaseQueue
 {
@@ -60,11 +66,6 @@ class DatabaseQueue extends BaseDatabaseQueue
     // Model / schema resolution
     // ---------------------------------------------------------------------
 
-    /**
-     * The Model class for the jobs table. An explicit setModel() / constructor
-     * argument wins, otherwise it is discovered by table name, the same way the
-     * validation presence verifier finds Models. No config needed.
-     */
     protected function resolveModelClass(): string
     {
         if ($this->model !== null && class_exists($this->model)) {
@@ -102,9 +103,6 @@ class DatabaseQueue extends BaseDatabaseQueue
         return $this->newBuilder()->getTable();
     }
 
-    /**
-     * Column name => 1-based tuple position, taken from the Model's $schema.
-     */
     protected function layout(): array
     {
         if ($this->layout !== null) {
@@ -150,15 +148,24 @@ class DatabaseQueue extends BaseDatabaseQueue
         ));
     }
 
+    /**
+     * Override Laravel's int-based record: Tarantool space expects datetime.
+     */
+    protected function buildDatabaseRecord($queue, $payload, $availableAt, $attempts = 0)
+    {
+        return [
+            'queue' => $queue,
+            'payload' => $payload,
+            'attempts' => $attempts,
+            'available_at' => DateTimeImmutable::createFromFormat('U', (string) $availableAt),
+            'created_at' => new DateTimeImmutable(),
+        ];
+    }
+
     // ---------------------------------------------------------------------
     // Pop / size / clear / delete / release
     // ---------------------------------------------------------------------
 
-    /**
-     * Pop the next available job, reserving it atomically.
-     * Available = not reserved and available_at <= now, or reservation expired
-     * (reserved_at <= now - retry_after).
-     */
     public function pop($queue = null)
     {
         $queue = $this->getQueue($queue);
@@ -177,25 +184,29 @@ class DatabaseQueue extends BaseDatabaseQueue
         $pAvailable = $layout['available_at'];
 
         $result = $this->database->getTarantoolClient()->evaluate("
+            local datetime = require('datetime')
             local space = box.space['{$space}']
             if space == nil then return nil end
+
+            local now = datetime.new({ timestamp = {$now} })
+            local expire = datetime.new({ timestamp = {$expire} })
 
             local found = nil
             for _, t in space:pairs() do
                 if t[{$pQueue}] == '{$queueEsc}' then
                     local reserved = t[{$pReserved}]
-                    local ready = (reserved == nil and t[{$pAvailable}] <= {$now})
-                        or (reserved ~= nil and reserved <= {$expire})
+                    local ready = (reserved == nil and t[{$pAvailable}] <= now)
+                        or (reserved ~= nil and reserved <= expire)
                     if ready then
                         found = t
-                        break -- primary index order, so this is the lowest key
+                        break
                     end
                 end
             end
 
             if found == nil then return nil end
 
-            local updated = space:update(found[{$pKey}], {{'+', {$pAttempts}, 1}, {'=', {$pReserved}, {$now}}})
+            local updated = space:update(found[{$pKey}], {{'+', {$pAttempts}, 1}, {'=', {$pReserved}, now}})
             if updated == nil then return nil end
             return updated:totable()
         ");
@@ -210,11 +221,8 @@ class DatabaseQueue extends BaseDatabaseQueue
         foreach ($this->schemaColumns as $i => $column) {
             $record[$column] = $row[$i] ?? null;
         }
-        // Laravel's DatabaseJob reads $record->id.
         $record['id'] = $row[$pKey - 1] ?? null;
 
-        // The queue manager calls setContainer() in production. When the queue is
-        // built by hand (tests, scripts) the container is unset, so fall back.
         $container = $this->container ?? Container::getInstance();
 
         return new DatabaseJob(
@@ -269,12 +277,9 @@ class DatabaseQueue extends BaseDatabaseQueue
         return (int) (is_array($result) ? ($result[0] ?? 0) : $result);
     }
 
-    /**
-     * Laravel signature: deleteReserved($queue, $id).
-     */
     public function deleteReserved($queue, $id)
     {
-        $this->layout(); // fail early with a clear message if the Model is wrong
+        $this->layout();
 
         $space = addslashes($this->spaceName());
         $idValue = is_numeric($id) ? (int) $id : "'" . addslashes((string) $id) . "'";
@@ -287,19 +292,11 @@ class DatabaseQueue extends BaseDatabaseQueue
         ");
     }
 
-    /**
-     * Laravel signature: release($queue, $job, $delay).
-     * Re-inserts the payload as a new row with the same attempts count.
-     */
     public function release($queue, $job, $delay)
     {
         return $this->pushToDatabase($queue, $job->payload, $delay, $job->attempts);
     }
 
-    /**
-     * Laravel signature: deleteAndRelease($queue, $job, $delay).
-     * $job is the DatabaseJob; its record holds the row.
-     */
     public function deleteAndRelease($queue, $job, $delay)
     {
         $record = $job->getJobRecord();
