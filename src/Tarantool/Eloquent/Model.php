@@ -694,4 +694,130 @@ abstract class Model extends BaseModel
         }
         return parent::fromJson($value);
     }
+    protected function setKeysForSelectQuery($query)
+    {
+        $query->where([$this->getKeyName() => $this->getKeyForSelectQuery()]);
+
+        return $query;
+    }
+
+    protected function setKeysForSaveQuery($query)
+    {
+        $query->where([$this->getKeyName() => $this->getKeyForSaveQuery()]);
+
+        return $query;
+    }
+
+    public function getFreshInstance()
+    {
+        if (! $this->exists) {
+            return;
+        }
+
+        return $this->newQueryWithoutScopes()
+            ->where([$this->getKeyName() => $this->getKey()])
+            ->first();
+    }
+    public function refresh()
+    {
+        if (! $this->exists) {
+            throw new \LogicException('Cannot refresh a model that does not exist.');
+        }
+
+        $fresh = $this->getFreshInstance();
+
+        if ($fresh === null) {
+            throw new \LogicException('Cannot refresh a model that no longer exists.');
+        }
+
+        $this->setRawAttributes($fresh->getAttributes());
+
+        // Do not use the base load() path. It calls eagerLoadRelations()
+        // on the query builder. Use the Tarantool load() below instead.
+        $this->load(collect($this->relations)->except('pivot')->keys()->toArray());
+
+        $this->syncOriginal();
+        $this->syncChanges();
+
+        return $this;
+    }
+
+    public function load($relations)
+    {
+        $items = is_string($relations) ? func_get_args() : (array) $relations;
+
+        foreach ($items as $key => $value) {
+            $name = is_string($key) ? $key : $value;
+
+            if (! is_string($name) || $name === '') {
+                continue;
+            }
+
+            $this->loadSingleRelation($name);
+        }
+
+        return $this;
+    }
+
+    public function loadMissing($relations)
+    {
+        $items = is_string($relations) ? func_get_args() : (array) $relations;
+
+        foreach ($items as $key => $value) {
+            $name = is_string($key) ? $key : $value;
+
+            if (! is_string($name) || $name === '') {
+                continue;
+            }
+
+            $first = explode('.', $name, 2)[0];
+
+            if ($this->relationLoaded($first) && ! str_contains($name, '.')) {
+                continue;
+            }
+
+            if ($this->relationLoaded($first) && str_contains($name, '.')) {
+                $related = $this->getAttribute($first);
+
+                $this->loadNestedMissing($related, explode('.', $name, 2)[1]);
+
+                continue;
+            }
+
+            $this->loadSingleRelation($name);
+        }
+
+        return $this;
+    }
+
+    protected function loadSingleRelation(string $name): void
+    {
+        $parts = explode('.', $name, 2);
+        $first = $parts[0];
+
+        $this->unsetRelation($first);
+
+        $related = $this->getAttribute($first);
+
+        if (isset($parts[1]) && $related !== null) {
+            $this->loadNestedMissing($related, $parts[1]);
+        }
+    }
+
+    protected function loadNestedMissing(mixed $related, string $rest): void
+    {
+        if ($related instanceof \Illuminate\Database\Eloquent\Model) {
+            $related->load($rest);
+
+            return;
+        }
+
+        if ($related instanceof \Illuminate\Support\Collection) {
+            foreach ($related as $item) {
+                if ($item instanceof \Illuminate\Database\Eloquent\Model) {
+                    $item->load($rest);
+                }
+            }
+        }
+    }
 }

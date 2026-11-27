@@ -34,23 +34,6 @@ class Connection extends BaseConnection
         ], $packer);
     }
 
-    public function getTarantoolClient(): Client
-    {
-        return $this->client;
-    }
-
-    public function evaluate(string $expression, array $parameters = [])
-    {
-        $result = $this->client->evaluate($expression, ...$parameters);
-
-        if (method_exists($this->client, 'flushSpaces')
-            && preg_match('/space.*(create|drop)/i', $expression)) {
-            $this->client->flushSpaces();
-        }
-
-        return $result;
-    }
-
     public function getPdo() { return null; }
     public function getReadPdo() { return null; }
 
@@ -93,14 +76,256 @@ class Connection extends BaseConnection
         return $this->postProcessor ?? new Processor();
     }
 
-    public function statement($query, $bindings = [])
-    {
-        $this->client->evaluate($query);
-        return true;
+protected $transactionStream = null;
+protected $transactionBuffer = []; // array of Closure
+protected $useBufferedTransaction = false;
+
+protected function openTransactionStream()
+{
+    if (method_exists($this->client, 'getStream')) {
+        return $this->client->getStream();
     }
 
-    public function unprepared($query)
+    if (method_exists($this->client, 'getConnection')) {
+        $conn = $this->client->getConnection();
+
+        if (is_object($conn) && method_exists($conn, 'getStream')) {
+            return $conn->getStream();
+        }
+
+        if (is_object($conn) && method_exists($conn, 'createStream')) {
+            return $conn->createStream();
+        }
+    }
+
+    if (method_exists($this->client, 'createStream')) {
+        return $this->client->createStream();
+    }
+
+    return null;
+}
+
+public function isInBufferedTransaction(): bool
+{
+    return $this->useBufferedTransaction && $this->transactions > 0;
+}
+
+public function bufferWrite(\Closure $fn): void
+{
+    $this->transactionBuffer[] = $fn;
+}
+
+protected function isWriteExpression(string $expression): bool
+{
+    return (bool) preg_match(
+        '/:(insert|update|delete|replace|upsert)\b|box\.schema|create_space|drop_space/i',
+        $expression
+    );
+}
+
+public function getTarantoolClient()
+{
+    // While buffering, Builder gets the wrapper, not the real client.
+    // $wrapper->getSpace()->update() will be buffered, not executed.
+    if ($this->isInBufferedTransaction()) {
+        return new BufferedTarantoolClient($this->client, $this);
+    }
+
+    return $this->client;
+}
+
+public function evaluate(string $expression, array $parameters = [])
+{
+    if ($this->isInBufferedTransaction()
+        && preg_match('/box\.(begin|commit|rollback)\s*\(/', $expression)) {
+        return [true];
+    }
+
+    if ($this->isInBufferedTransaction() && $this->isWriteExpression($expression)) {
+        $client = $this->client;
+        $this->bufferWrite(function () use ($client, $expression, $parameters) {
+            return $client->evaluate($expression, ...$parameters);
+        });
+
+        return [true];
+    }
+
+    $target = $this->transactionStream ?? $this->client;
+    $result = $target->evaluate($expression, ...$parameters);
+
+    if (method_exists($this->client, 'flushSpaces')
+        && preg_match('/space.*(create|drop)/i', $expression)) {
+        $this->client->flushSpaces();
+    }
+
+    return $result;
+}
+
+public function beginTransaction()
+{
+    if ($this->transactions === 0) {
+        $stream = $this->openTransactionStream();
+
+        if ($stream !== null) {
+            $this->transactionStream = $stream;
+            $this->useBufferedTransaction = false;
+            $this->evaluate('return box.begin()');
+        } else {
+            $this->transactionStream = null;
+            $this->useBufferedTransaction = true;
+            $this->transactionBuffer = [];
+        }
+    }
+
+    $this->transactions++;
+}
+
+public function commit()
+{
+    if ($this->transactions === 0) {
+        return;
+    }
+
+    $this->transactions--;
+
+    if ($this->transactions !== 0) {
+        return;
+    }
+
+    if ($this->useBufferedTransaction) {
+        $buffer = $this->transactionBuffer;
+        $this->transactionBuffer = [];
+        $this->useBufferedTransaction = false;
+
+        foreach ($buffer as $fn) {
+            $fn();
+        }
+
+        if (method_exists($this->client, 'flushSpaces')) {
+            // Flush once after replay, spaces may have been created.
+            // Keep your existing flush logic if you need per-op flush.
+        }
+
+        return;
+    }
+
+    try {
+        $this->evaluate('return box.commit()');
+    } finally {
+        $this->transactionStream = null;
+    }
+}
+
+public function rollBack($toLevel = null)
+{
+    if ($this->transactions === 0) {
+        return;
+    }
+
+    $target = $toLevel ?? $this->transactions - 1;
+
+    if ($target > 0) {
+        $this->transactions = $target;
+
+        return;
+    }
+
+    if ($this->useBufferedTransaction) {
+        $this->transactionBuffer = [];
+        $this->useBufferedTransaction = false;
+        $this->transactions = 0;
+
+        return;
+    }
+
+    try {
+        $this->evaluate('return box.rollback()');
+    } finally {
+        $this->transactions = 0;
+        $this->transactionStream = null;
+    }
+}
+
+public function transaction(\Closure $callback, $attempts = 1)
+{
+    for ($i = 1; $i <= $attempts; $i++) {
+        $this->beginTransaction();
+
+        try {
+            $result = $callback($this);
+            $this->commit();
+
+            return $result;
+        } catch (\Throwable $e) {
+            $this->rollBack();
+
+            if ($i >= $attempts) {
+                throw $e;
+            }
+        }
+    }
+}
+
+}
+
+class BufferedTarantoolClient
+{
+    private $real;
+    private $connection;
+
+    public function __construct($real, $connection)
     {
-        return $this->statement($query);
+        $this->real = $real;
+        $this->connection = $connection;
+    }
+
+    public function __call($method, $args)
+    {
+        if ($method === 'getSpace') {
+            $realSpace = $this->real->getSpace(...$args);
+
+            return new BufferedTarantoolSpace($realSpace, $this->connection);
+        }
+
+        if (($method === 'evaluate' || $method === 'call')
+            && $this->connection->isInBufferedTransaction()) {
+            $real = $this->real;
+            $this->connection->bufferWrite(function () use ($real, $method, $args) {
+                return $real->$method(...$args);
+            });
+
+            return [true];
+        }
+
+        return $this->real->$method(...$args);
+    }
+}
+
+class BufferedTarantoolSpace
+{
+    private $real;
+    private $connection;
+
+    public function __construct($real, $connection)
+    {
+        $this->real = $real;
+        $this->connection = $connection;
+    }
+
+    public function __call($method, $args)
+    {
+        $writes = ['insert', 'update', 'delete', 'replace', 'upsert'];
+
+        if (in_array($method, $writes, true) && $this->connection->isInBufferedTransaction()) {
+            $real = $this->real;
+            $this->connection->bufferWrite(function () use ($real, $method, $args) {
+                return $real->$method(...$args);
+            });
+
+            return true;
+        }
+
+        // Reads - select, get, count, etc. - run immediately.
+        return $this->real->$method(...$args);
     }
 }

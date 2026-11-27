@@ -9,6 +9,7 @@ use Tarantool\Nosql\Queue\DatabaseConnector;
 use Tarantool\Nosql\Queue\DatabaseFailedJobProvider;
 use Tarantool\Nosql\Support\ModelResolver;
 use Tarantool\Nosql\Validation\DatabasePresenceVerifier;
+use Tarantool\Nosql\Models\PersonalAccessToken;
 
 class ServiceProvider extends BaseServiceProvider
 {
@@ -105,5 +106,89 @@ class ServiceProvider extends BaseServiceProvider
                 Migrate::class,
             ]);
         }
+
+        $this->bootSanctum();
+    }
+
+    protected function bootSanctum(): void
+    {
+        $guard = $this->resolveAuthGuard();
+
+        if ($guard !== 'sanctum') {
+            return;
+        }
+
+        if (! class_exists(\Laravel\Sanctum\Sanctum::class)) {
+            throw new \RuntimeException(
+                'AUTH_GUARD=sanctum but laravel/sanctum is not installed. ' .
+                'Install laravel/sanctum or set AUTH_GUARD=web to disable Sanctum.'
+            );
+        }
+
+        \Laravel\Sanctum\Sanctum::usePersonalAccessTokenModel(
+            \Tarantool\Nosql\Models\PersonalAccessToken::class
+        );
+
+        \Illuminate\Support\Facades\Auth::viaRequest('sanctum', function ($request) {
+            $token = $request->bearerToken();
+
+            if (! $token) {
+                return null;
+            }
+
+            $accessToken = \Tarantool\Nosql\Models\PersonalAccessToken::findToken($token);
+
+            if (! $accessToken) {
+                return null;
+            }
+
+            if ($accessToken['expires_at'] !== null && $accessToken['expires_at'] < now()) {
+                return null;
+            }
+
+            $userClass = $accessToken['tokenable_type'];
+            $user = $userClass::where(['id' => (int) $accessToken['tokenable_id']])->first();
+
+            if (! $user) {
+                return null;
+            }
+
+            $user->withAccessToken($accessToken);
+
+            return $user;
+        });
+    }
+
+    protected function resolveAuthGuard(): mixed
+    {
+        // 1. Config, works with array (package tests) or Repository (real app).
+        try {
+            $config = app('config');
+
+            if (is_array($config)) {
+                $fromConfig = $config['auth']['defaults']['guard'] ?? null;
+
+                if ($fromConfig !== null) {
+                    return $fromConfig;
+                }
+            } elseif (is_object($config) && method_exists($config, 'get')) {
+                $fromConfig = $config->get('auth.defaults.guard');
+
+                if ($fromConfig !== null) {
+                    return $fromConfig;
+                }
+            }
+        } catch (\Throwable $e) {
+            // Fall through to env.
+        }
+
+        // 2. Env, what AUTH_GUARD actually is in a real app.
+        $env = $_ENV['AUTH_GUARD'] ?? $_SERVER['AUTH_GUARD'] ?? getenv('AUTH_GUARD');
+
+        if ($env === false) {
+            return null;
+        }
+
+        return $env;
     }
 }

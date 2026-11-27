@@ -87,6 +87,9 @@ class ModelResolver
             'failed_jobs' => class_exists(\Tarantool\Nosql\Models\FailedJob::class)
                 ? \Tarantool\Nosql\Models\FailedJob::class
                 : null,
+            'personal_access_tokens' => class_exists(\Tarantool\Nosql\Models\PersonalAccessToken::class)
+                ? \Tarantool\Nosql\Models\PersonalAccessToken::class
+                : null,
             default => null,
         };
     }
