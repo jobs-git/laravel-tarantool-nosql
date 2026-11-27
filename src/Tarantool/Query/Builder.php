@@ -181,6 +181,57 @@ class Builder
             $this->schema = array_values(array_map('strval', $names));
         }
     }
+
+    /**
+     * Schema-only column check. No introspection, only $this->schema.
+     */
+    protected function hasColumn(string $column): bool
+    {
+        $this->ensureSchema();
+        return in_array($this->unqualifiedColumn($column), $this->schema, true);
+    }
+
+    protected function freshTimestamp(): \Carbon\Carbon
+    {
+        return \Carbon\Carbon::now();
+    }
+
+    /**
+     * Fill created_at / updated_at on create when the columns exist in schema
+     * and the caller did not already provide them. Same Carbon instance for both.
+     */
+    protected function applyCreateTimestamps(array $attributes): array
+    {
+        $this->ensureSchema();
+        $now = null;
+        if ($this->hasColumn('created_at') && ! isset($attributes['created_at'])) {
+            if ($now === null) {
+                $now = $this->freshTimestamp();
+            }
+            $attributes['created_at'] = $now;
+        }
+        if ($this->hasColumn('updated_at') && ! isset($attributes['updated_at'])) {
+            if ($now === null) {
+                $now = $this->freshTimestamp();
+            }
+            $attributes['updated_at'] = $now;
+        }
+        return $attributes;
+    }
+
+    /**
+     * Fill updated_at on update when the column exists in schema
+     * and the caller did not already provide it.
+     */
+    protected function applyUpdateTimestamps(array $values): array
+    {
+        $this->ensureSchema();
+        if ($this->hasColumn('updated_at') && ! isset($values['updated_at'])) {
+            $values['updated_at'] = $this->freshTimestamp();
+        }
+        return $values;
+    }
+
     public function getModel(): mixed
     {
         if ($this->modelClass !== null && class_exists($this->modelClass)) {
@@ -1239,6 +1290,8 @@ class Builder
      */
     public function update(array $values): mixed
     {
+        $values = $this->applyUpdateTimestamps($values);
+
         // Procedure path: call -> where -> update()
         if ($this->procedure !== null) {
             $this->validateProcedure($this->procedure, 2);
@@ -1378,6 +1431,7 @@ class Builder
     public function create(array $attributes): mixed
     {
         $this->ensureSchema();
+        $attributes = $this->applyCreateTimestamps($attributes);
         $space = $this->connection->getTarantoolClient()->getSpace($this->table);
 
         $tuple = [];
@@ -1406,6 +1460,7 @@ class Builder
     /**
      * Delete a record directly using its primary key.
      * If call() was used: procedure delete, 1 map.
+     * If deleted_at exists in schema: soft delete by setting deleted_at to now.
      */
     public function delete()
     {
@@ -1473,6 +1528,15 @@ class Builder
         $_pk = (int) $_pk;
 
         $space = $this->connection->getTarantoolClient()->getSpace($this->table);
+
+        if ($this->hasColumn('deleted_at')) {
+            $deletedAtIndex = array_search('deleted_at', $this->schema, true);
+            if ($deletedAtIndex !== false) {
+                $deletedAt = $this->normalizeValueForWrite('deleted_at', $this->freshTimestamp());
+                $space->update([$_pk], Operations::set($deletedAtIndex, $deletedAt));
+                return true;
+            }
+        }
 
         return $space->delete([$_pk]);
     }
