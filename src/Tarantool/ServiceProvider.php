@@ -2,11 +2,10 @@
 
 namespace Tarantool\Nosql;
 
-use Illuminate\Queue\DatabaseQueue as LaravelDatabaseQueue;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\ServiceProvider as BaseServiceProvider;
 use Tarantool\Nosql\Console\Commands\Migrate;
-use Tarantool\Nosql\Queue\DatabaseQueue as TarantoolDatabaseQueue;
+use Tarantool\Nosql\Queue\DatabaseConnector;
 use Tarantool\Nosql\Validation\DatabasePresenceVerifier;
 
 class ServiceProvider extends BaseServiceProvider
@@ -60,29 +59,10 @@ class ServiceProvider extends BaseServiceProvider
 
         // Queue must be after DB::extend, so the Tarantool driver exists
         // when the queue tries to resolve its connection.
-        // Use the $config Laravel passes in, not the global database queue config.
-        $this->app['queue']->extend('database', function ($app, $config) {
-            $connectionName = $config['connection'] ?? config('database.default');
-            $connection = $app['db']->connection($connectionName);
-
-            if ($connection instanceof Connection) {
-                return new TarantoolDatabaseQueue(
-                    $connection,
-                    $config['table'] ?? 'jobs',
-                    $config['queue'] ?? 'default',
-                    $config['retry_after'] ?? 90,
-                    $config['after_commit'] ?? false,
-                    $config['model'] ?? null
-                );
-            }
-
-            return new LaravelDatabaseQueue(
-                $connection,
-                $config['table'] ?? 'jobs',
-                $config['queue'] ?? 'default',
-                $config['retry_after'] ?? 90,
-                $config['after_commit'] ?? false
-            );
+        // QueueManager calls this resolver with 0 args, it must return a Connector.
+        // Connector::connect($config) is the one that gets $config.
+        $this->app['queue']->extend('database', function () {
+            return new DatabaseConnector($this->app['db']);
         });
 
         // If the validator factory was already built before this provider booted,

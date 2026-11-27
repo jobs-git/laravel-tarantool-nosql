@@ -250,3 +250,105 @@ test('it can insertGetId a failed job with uuid', function () {
     expect($found)->not->toBeNull()
         ->and($found['payload'])->toBe('failed-payload');
 });
+
+test('it resolves through QueueManager', function () {
+    $container = \Illuminate\Container\Container::getInstance();
+
+    $resolver = new class implements \Illuminate\Database\ConnectionResolverInterface {
+        public function connection($name = null)
+        {
+            return Capsule::connection($name);
+        }
+
+        public function getDefaultConnection()
+        {
+            return 'default';
+        }
+
+        public function setDefaultConnection($name)
+        {
+        }
+    };
+
+    $container->instance('db', $resolver);
+
+    // Fake config - Capsule tests have no illuminate/config, and
+    // QueueManager + ModelResolver both call config() / app('config')
+    $config = new class([
+        'database' => [
+            'default' => 'default',
+            'connections' => [
+                'tarantool' => ['database' => 'app'],
+            ],
+        ],
+        'tarantool' => ['database' => 'app'],
+        'queue' => [
+            'default' => 'database',
+            'connections' => [
+                'database' => [
+                    'driver' => 'database',
+                    'table' => 'jobs',
+                    'queue' => 'default',
+                    'retry_after' => 90,
+                    'connection' => null,
+                ],
+            ],
+        ],
+    ]) implements \ArrayAccess {
+        public function __construct(protected array $items)
+        {
+        }
+
+        public function get($key, $default = null)
+        {
+            $value = $this->items;
+            foreach (explode('.', $key) as $segment) {
+                if (! is_array($value) || ! array_key_exists($segment, $value)) {
+                    return $default;
+                }
+                $value = $value[$segment];
+            }
+            return $value;
+        }
+
+        public function offsetExists($offset): bool
+        {
+            return $this->get($offset) !== null;
+        }
+
+        public function offsetGet($offset): mixed
+        {
+            return $this->get($offset);
+        }
+
+        public function offsetSet($offset, $value): void
+        {
+            $this->items[$offset] = $value;
+        }
+
+        public function offsetUnset($offset): void
+        {
+            unset($this->items[$offset]);
+        }
+    };
+
+    $container->instance('config', $config);
+
+    $manager = new \Illuminate\Queue\QueueManager($container);
+
+    // This is what ServiceProvider now does - 0 args, returns a Connector
+    $manager->extend('database', fn () => new \Tarantool\Nosql\Queue\DatabaseConnector($resolver));
+
+    // No addConnection() - QueueManager has no such method.
+    // It reads the connection config from app('config') above.
+    $queue = $manager->connection('database');
+
+    expect($queue)->toBeInstanceOf(\Tarantool\Nosql\Queue\DatabaseQueue::class);
+
+    $queue->pushRaw('via-manager', 'default');
+
+    $job = $queue->pop('default');
+
+    expect($job)->not->toBeNull()
+        ->and($job->getRawBody())->toBe('via-manager');
+});
