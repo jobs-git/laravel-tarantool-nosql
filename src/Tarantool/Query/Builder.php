@@ -73,7 +73,7 @@ class Builder
         ?string $modelClass = null
     ) {
         $this->connection = $connection;
-        $this->table = $this->prefixTable($table);
+        $this->table = $this->spaceName($table);
         $this->primaryKey = $primaryKey;
         $this->schema = $schema;
         $this->modelClass = $modelClass;
@@ -144,7 +144,7 @@ class Builder
     /**
      * Prefix a table to a space name, idempotently.
      */
-    protected function prefixTable(string $table): string
+    protected function spaceName(string $table): string
     {
         $db = '';
         if (is_object($this->connection) && method_exists($this->connection, 'getDatabase')) {
@@ -158,7 +158,29 @@ class Builder
         }
         return $db . '_' . $table;
     }
+    public function getSpaceName(): string
+    {
+        return $this->spaceName($this->table);
+    }
+    protected function ensureSchema(): void
+    {
+        if ($this->schema !== []) {
+            return;
+        }
 
+        $client = $this->connection->getTarantoolClient();
+        $escaped = addslashes($this->table);
+        $info = $client->evaluate("local f = box.space['{$escaped}']:format(); local t = {}; for _, field in ipairs(f) do t[#t+1] = field.name end; return t");
+        $names = is_array($info) ? ($info[0] ?? $info) : [];
+
+        if (is_array($names) && isset($names[0]) && is_array($names[0])) {
+            $names = $names[0];
+        }
+
+        if (is_array($names) && $names !== []) {
+            $this->schema = array_values(array_map('strval', $names));
+        }
+    }
     public function getModel(): mixed
     {
         if ($this->modelClass !== null && class_exists($this->modelClass)) {
@@ -704,6 +726,7 @@ class Builder
      */
     public function first($columns = ['*'])
     {
+        $this->ensureSchema();
         // Set directly, not via limit(), so it does not count as explicit slicing.
         if ($this->limit === null) {
             $this->limit = 1;
@@ -723,6 +746,7 @@ class Builder
      */
     public function where($conditions)
     {
+        $this->ensureSchema();
         if ($this->whereCalled) {
             throw new \BadMethodCallException(
                 "Tarantool strict standard enforced: Chaining multiple where() calls is not allowed. " .
@@ -848,6 +872,7 @@ class Builder
      */
     public function get($columns = ['*'])
     {
+        $this->ensureSchema();
         // 1. Procedure path: call() -> where() -> get() / first()
         if ($this->procedure !== null) {
             $this->validateProcedure($this->procedure, 1);
@@ -1352,6 +1377,7 @@ class Builder
      */
     public function create(array $attributes): mixed
     {
+        $this->ensureSchema();
         $space = $this->connection->getTarantoolClient()->getSpace($this->table);
 
         $tuple = [];
@@ -1503,5 +1529,60 @@ class Builder
         }
 
         return $this->newRecordFromRow($row);
+    }
+    public function insert(array $values)
+    {
+        if (isset($values[0]) && is_array($values[0])) {
+            foreach ($values as $row) {
+                $this->create($row);
+            }
+
+            return true;
+        }
+
+        $this->create($values);
+
+        return true;
+    }
+
+    public function insertGetId(array $values, $sequence = null)
+    {
+        if (isset($values['uuid'])) {
+            $this->create($values);
+
+            return $values['uuid'];
+        }
+
+        if (! isset($values['id'])) {
+            $values['id'] = $this->nextId();
+        }
+
+        $this->create($values);
+
+        return $values['id'];
+    }
+
+    protected function nextId(): int
+    {
+        $client = $this->connection->getTarantoolClient();
+        $escapedTable = addslashes($this->table);
+        $info = $client->evaluate("local m = box.space['{$escapedTable}'].index.primary:max(); if m == nil then return nil end; return m[1]");
+        $max = is_array($info) ? ($info[0] ?? null) : $info;
+
+        if ($max === null) {
+            return 1;
+        }
+
+        return (int) $max + 1;
+    }
+
+    public function lockForUpdate()
+    {
+        return $this;
+    }
+
+    public function sharedLock()
+    {
+        return $this->lockForUpdate();
     }
 }
