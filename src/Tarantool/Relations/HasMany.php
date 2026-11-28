@@ -65,4 +65,39 @@ class HasMany extends BaseHasMany
         }
         return $models;
     }
+    public function get($columns = ['*'])
+    {
+        $related = $this->getRelated();
+        $query = $related->newQuery();
+
+        // newQuery() may be Eloquent Builder wrapping Tarantool Builder.
+        // getByKeys() lives on the Tarantool Builder.
+        $base = method_exists($query, 'getQuery') ? $query->getQuery() : $query;
+
+        if (method_exists($base, 'getByKeys')) {
+            return $base->getByKeys($this->getForeignKeyName(), [$this->getParentKey()]);
+        }
+
+        return $query->where([$this->getForeignKeyName() => $this->getParentKey()])->get();
+    }
+
+    public function pluck($column, $key = null)
+    {
+        return $this->get()->pluck($column, $key);
+    }
+
+    public function __call($method, $parameters)
+    {
+        try {
+            return parent::__call($method, $parameters);
+        } catch (\BadMethodCallException $e) {
+            $results = $this->get();
+
+            if (method_exists($results, $method)) {
+                return $results->$method(...$parameters);
+            }
+
+            throw $e;
+        }
+    }
 }

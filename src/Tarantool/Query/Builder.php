@@ -1148,6 +1148,17 @@ class Builder
         return collect($models);
     }
 
+    public function pluck(string $column, ?string $key = null): \Illuminate\Support\Collection
+    {
+        $rows = $this->get();
+
+        if ($key === null) {
+            return $rows->pluck($column);
+        }
+
+        return $rows->pluck($column, $key);
+    }
+
     /**
      * Internal batch fetch for relations only. Not reachable via where().
      * Column is allowlisted against $schema and the index is checked first.
