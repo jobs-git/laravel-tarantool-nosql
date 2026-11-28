@@ -364,6 +364,11 @@ test('getByKeys returns the right models for a key list', function () {
     expect($result->pluck('name')->all())->toEqualCanonicalizing(['Ana', 'Bob']);
 });
 
-test('where() with an array still throws, relations do not use it', function () {
-    expect(fn () => RelTransaction::where(['id' => [1, 4, 10]])->get())->toThrow(\RuntimeException::class);
+test('where() with an array returns Collection, relations do not use it', function () {
+    $rows = RelTransaction::where(['id' => [1, 4, 10]])->get();
+
+    expect($rows)->toBeInstanceOf(\Illuminate\Support\Collection::class);
+    foreach ($rows as $row) {
+        expect($row->id)->toBeIn([1, 4, 10]);
+    }
 });

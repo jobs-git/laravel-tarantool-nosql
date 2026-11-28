@@ -33,7 +33,7 @@ beforeEach(function () {
 test('it can create and fetch records via explicit-schema model', function () {
     TestUser::create([
         'id' => 501,
-        'name' => 'Sarah Connor',
+        'name' => 'Test User 501',
         'email' => 'sarah@resistance.org'
     ]);
 
@@ -41,7 +41,7 @@ test('it can create and fetch records via explicit-schema model', function () {
         ['id' => 501]
         )->first();
 
-    expect($user['name'])->toBe('Sarah Connor');
+    expect($user['name'])->toBe('Test User 501');
     expect($user['email'])->toBe('sarah@resistance.org');
 });
 
@@ -49,7 +49,7 @@ test('it can update records via explicit-schema model', function () {
     // Create initial record
     TestUser::create([
         'id' => 502,
-        'name' => 'John Connor',
+        'name' => 'Test User 502',
         'email' => 'john@resistance.org'
     ]);
 
@@ -57,17 +57,14 @@ test('it can update records via explicit-schema model', function () {
     TestUser::where(
         ['id' => 502]
         )->update([
-        'name' => 'John T. Connor'
+        'name' => 'Test User 502 Updated'
     ]);
 
     $updated = TestUser::where(
         ['id' => 502]
         )->first();
-    expect($updated['name'])->toBe('John T. Connor');
+    expect($updated['name'])->toBe('Test User 502 Updated');
 });
-
-
-
 
 test('it handles limit correctly with contiguous primary IDs', function () {
     // Create records with contiguous primary IDs
@@ -79,7 +76,7 @@ test('it handles limit correctly with contiguous primary IDs', function () {
     // >= + asc is direct, limit works. limit() with no where() is unbounded and throws.
     $users = TestUser::where(['id' => ['>=' => 101]])->limit(2)->get();
 
-    expect($users)->toBeArray();
+    expect($users)->toBeInstanceOf(\Illuminate\Support\Collection::class);
     expect(count($users))->toBe(2);
     expect($users[0]['id'])->toBe(101);
     expect($users[1]['id'])->toBe(102);
@@ -94,7 +91,7 @@ test('it handles offset correctly for pagination and skipping', function () {
     // Skip the first record and take the next 2
     $users = TestUser::where(['id' => ['>=' => 101]])->limit(2)->offset(1)->get();
 
-    expect($users)->toBeArray();
+    expect($users)->toBeInstanceOf(\Illuminate\Support\Collection::class);
     expect(count($users))->toBe(2);
     expect($users[0]['id'])->toBe(202);
     expect($users[1]['id'])->toBe(203);
@@ -109,7 +106,7 @@ test('it handles limit seamlessly when resulting primary IDs are non-contiguous'
     // Query with a limit (Tarantool iterates the primary index sequentially)
     $users = TestUser::where(['id' => ['>=' => 101]])->limit(2)->get();
 
-    expect($users)->toBeArray();
+    expect($users)->toBeInstanceOf(\Illuminate\Support\Collection::class);
     expect(count($users))->toBe(2);
     
     // Verify the primary IDs retrieved are non-contiguous but correctly sliced by the limit
@@ -117,15 +114,10 @@ test('it handles limit seamlessly when resulting primary IDs are non-contiguous'
     expect($users[1]['id'])->toBe(750);
 });
 
-
-
-
-
-
 test('it can query records using greater than or equal operator (lower boundary inclusive, forward scan)', function () {
-    TestUser::create(['id' => 601, 'name' => 'Alice', 'email' => 'alice@test.org']);
-    TestUser::create(['id' => 602, 'name' => 'Bob', 'email' => 'bob@test.org']);
-    TestUser::create(['id' => 603, 'name' => 'Charlie', 'email' => 'charlie@test.org']);
+    TestUser::create(['id' => 601, 'name' => 'Test User 601', 'email' => 'alice@test.org']);
+    TestUser::create(['id' => 602, 'name' => 'Test User 602', 'email' => 'bob@test.org']);
+    TestUser::create(['id' => 603, 'name' => 'Test User 603', 'email' => 'charlie@test.org']);
 
     // id >= 602 scans forward: returns 602, then 603
     $results = TestUser::where(['id' => ['>=' => 602]])
@@ -138,9 +130,9 @@ test('it can query records using greater than or equal operator (lower boundary 
 });
 
 test('it can query records using less than or equal operator (upper boundary inclusive, backward scan)', function () {
-    TestUser::create(['id' => 701, 'name' => 'Dave', 'email' => 'dave@test.org']);
-    TestUser::create(['id' => 702, 'name' => 'Eve', 'email' => 'eve@test.org']);
-    TestUser::create(['id' => 703, 'name' => 'Frank', 'email' => 'frank@test.org']);
+    TestUser::create(['id' => 701, 'name' => 'Test User 701', 'email' => 'dave@test.org']);
+    TestUser::create(['id' => 702, 'name' => 'Test User 702', 'email' => 'eve@test.org']);
+    TestUser::create(['id' => 703, 'name' => 'Test User 703', 'email' => 'frank@test.org']);
 
     // id <= 702 scans backward: returns 702 (boundary), then 701
     $results = TestUser::where(['id' => ['<=' => 702]])
@@ -153,10 +145,7 @@ test('it can query records using less than or equal operator (upper boundary inc
     expect($results[1]['id'])->toBe(701);
 });
 
-
-
 // test if errors are executed
-
 
 test('it throws an exception when where clause uses positional arguments instead of an array', function () {
     // This should fail because it violates  strict associative-array standard
@@ -167,7 +156,7 @@ test('it throws an exception when where clause uses positional arguments instead
 
 test('it throws an exception when attempting to chain multiple where clauses', function () {
     expect(function () {
-        TestUser::where(['id' => 501])->where(['name' => 'Sarah Connor'])->get();
+        TestUser::where(['id' => 501])->where(['name' => 'Test User 501'])->get();
     })->toThrow(\BadMethodCallException::class);
 });
 
@@ -178,33 +167,8 @@ test('it throws an error when attempting update->where instead of where->update'
     })->toThrow(\Error::class);
 });
 
-test('it can fetch multiple records using an array list of IDs', function () {
-    // Create multiple test records
-    TestUser::create([
-        'id' => 601,
-        'name' => 'Kyle Reese',
-        'email' => 'kyle@resistance.org'
-    ]);
-
-    TestUser::create([
-        'id' => 602,
-        'name' => 'John Connor',
-        'email' => 'john@resistance.org'
-    ]);
-
-    TestUser::create([
-        'id' => 603,
-        'name' => 'Sarah Connor',
-        'email' => 'sarah@resistance.org'
-    ]);
-
-    expect(fn () => TestUser::where(['id' => [601, 603]])->get())
-        ->toThrow(\RuntimeException::class, "Multi-ID / array-based lookups are strictly prohibited");
-});
-
-
 test('it throws an exception when attempting to update using any range operator', function () {
-    TestUser::create(['id' => 801, 'name' => 'Grace', 'email' => 'grace@test.org']);
+    TestUser::create(['id' => 801, 'name' => 'Test User 801', 'email' => 'grace@test.org']);
 
     expect(fn () => TestUser::where(['id' => ['>=' => 801]])->update(['name' => 'Blocked']))
         ->toThrow(\RuntimeException::class, 'Updates can only be performed using exact-match equality');
@@ -241,23 +205,22 @@ test('it can store and retrieve native datetime values seamlessly', function () 
 
     TestUserWithTimestamp::create([
         'id' => 901,
-        'name' => 'Terminator',
+        'name' => 'Test User 901',
         'email' => 't800@skynet.org',
         'created_at' => $now,
     ]);
 
     $user = TestUserWithTimestamp::where(['id' => 901])->first();
 
-    expect($user['name'])->toBe('Terminator');
+    expect($user['name'])->toBe('Test User 901');
     expect($user['created_at'])->toBeInstanceOf(DateTimeImmutable::class);
     expect($user['created_at']->format('Y-m-d H:i:s'))->toBe('2026-06-06 12:00:00');
 });
 
-
 test('it can read record attributes via both object property (->) and array key ([]) syntax', function () {
     $created = TestUser::create([
         'id' => 1101,
-        'name' => 'Sarah Connor',
+        'name' => 'Test User 1101',
         'email' => 'sarah@resistance.org',
     ]);
 
@@ -266,18 +229,18 @@ test('it can read record attributes via both object property (->) and array key 
     // Read via object property (->)
     expect($created->id)->toBe(1101)
         ->and($fetched->id)->toBe(1101)
-        ->and($fetched->name)->toBe('Sarah Connor')
+        ->and($fetched->name)->toBe('Test User 1101')
         ->and($fetched->email)->toBe('sarah@resistance.org')
         // Read via array key ([])
         ->and($fetched['id'])->toBe(1101)
-        ->and($fetched['name'])->toBe('Sarah Connor')
+        ->and($fetched['name'])->toBe('Test User 1101')
         ->and($fetched['email'])->toBe('sarah@resistance.org');
 });
 
 test('it throws an error when attempting assignment on a returned record', function () {
     TestUser::create([
         'id' => 1102,
-        'name' => 'John Connor',
+        'name' => 'Test User 1102',
         'email' => 'john@resistance.org',
     ]);
 
@@ -419,4 +382,16 @@ test('it does not throw when deleting a non-existent primary key', function () {
     TestUser::where(['id' => 9999])->delete();
 
     expect(TestUser::where(['id' => 1205])->first()['name'])->toBe('Still Here');
+});
+
+test('it can fetch multiple records using an array list of IDs', function () {
+    TestUser::create(['id' => 4601, 'name' => 'Test User 601', 'email' => 'kyle@resistance.org']);
+    TestUser::create(['id' => 4602, 'name' => 'Test User 602', 'email' => 'john@resistance.org']);
+    TestUser::create(['id' => 4603, 'name' => 'Test User 603', 'email' => 'sarah@resistance.org']);
+
+    $rows = TestUser::where(['id' => [4601, 4603]])->get();
+
+    expect($rows)->toBeInstanceOf(\Illuminate\Support\Collection::class);
+    expect($rows)->toHaveCount(2);
+    expect($rows->pluck('id')->all())->toBe([4601, 4603]);
 });

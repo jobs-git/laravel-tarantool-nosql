@@ -126,7 +126,7 @@ test('find is disabled and where first is the explicit lookup', function () {
 test('get returns array of entity models', function () {
     $rows = EntityTestUser::where(['id' => 1])->get();
 
-    expect($rows)->toBeArray();
+    expect($rows)->toBeInstanceOf(\Illuminate\Support\Collection::class);
     expect(count($rows))->toBe(1);
     expect($rows[0])->toBeInstanceOf(EntityTestUser::class);
     expect($rows[0])->not->toBeInstanceOf(ReadOnlyRecord::class);
@@ -134,9 +134,9 @@ test('get returns array of entity models', function () {
 
     $first = EntityTestUser::where(['id' => 1])->get();
     $second = EntityTestUser::where(['id' => 2])->get();
-    $all = array_merge($first, $second);
+    $all = $first->merge($second);
 
-    expect($all)->toBeArray();
+    expect($all)->toBeInstanceOf(\Illuminate\Support\Collection::class);
     expect(count($all))->toBe(2);
     foreach ($all as $row) {
         expect($row)->toBeInstanceOf(EntityTestUser::class);
@@ -278,7 +278,7 @@ test('builder without model fallback still returns ReadOnlyRecord with toArray',
 
     $rows = $builderForGet->where(['id' => 1])->get();
 
-    expect($rows)->toBeArray();
+    expect($rows)->toBeInstanceOf(\Illuminate\Support\Collection::class);
     expect(count($rows))->toBe(1);
     expect($rows[0])->toBeInstanceOf(ReadOnlyRecord::class);
     expect($rows[0]->toArray())->toBe([

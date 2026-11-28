@@ -157,9 +157,14 @@ test('exact select defaults to limit 1', function () {
         ->and($row['id'])->toBe(1);
 });
 
-test('range select blocks multi-id array', function () {
-    expect(fn () => TestRangeOrder::where(['id' => [1, 4, 10]])->get())
-        ->toThrow(RuntimeException::class, 'Multi-ID');
+test('range select allows multi-id array', function () {
+    $rows = TestRangeOrder::where(['id' => [1, 4, 10]])->get();
+
+    expect($rows)->toBeInstanceOf(\Illuminate\Support\Collection::class);
+    // No throw, and every returned row must be one of the requested IDs.
+    foreach ($rows as $row) {
+        expect($row->id)->toBeIn([1, 4, 10]);
+    }
 });
 
 test('range select throws when querying column without index', function () {

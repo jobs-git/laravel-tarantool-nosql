@@ -28,8 +28,8 @@ use Tarantool\Nosql\Support\Decimal;
  * User::where(['created_at' => ['>=' => $ts]])->limit(20)->offset(40)->get();
  * User::where(['score' => ['>' => 3]])->get(); // defaults to limit 1000
  *
- * // Multi-ID IN list - BLOCKED, non-contiguous iteration
- * // User::where(['id' => [1,4,10]])->get(); // throws
+ * // Multi-ID IN list - via getByKeys(), one select per key, returns Collection
+ * User::where(['id' => [1,4,10]])->get(); // allowed
  *
  * // Ordering - STRICT: must be same column as where() for normal select
  * // Mismatched 4 (> + desc, >= + desc, < + asc, <= + asc): fetch with the filter
@@ -827,8 +827,8 @@ class Builder
                     $operator = $opKey;
                     $value = $value[$opKey];
                 }
-                // Otherwise an array param for call(), keep it whole.
-                // get() / update() / delete() throw if it is used for a bulk query.
+                // Otherwise a list like [601, 603] for multi-ID - keep it whole.
+                // get() delegates it to getByKeys(). update()/delete() still throw for it.
             }
 
             $this->wheres[$column] = [
@@ -838,6 +838,15 @@ class Builder
         }
 
         return $this;
+    }
+
+    /**
+     * Multi-ID helper for whereKey() / queue restoration.
+     * where(['id' => [1,2]]) -> get() already handles this via getByKeys().
+     */
+    public function whereIn(string $column, array $values)
+    {
+        return $this->where([$column => array_values($values)]);
     }
 
     /**
@@ -1013,13 +1022,6 @@ class Builder
         $operator = $cond['operator'];
         $value = $cond['value'];
 
-        if (is_array($value)) {
-            throw new \RuntimeException(
-                "Tarantool strict standard enforced: Multi-ID / array-based lookups are strictly prohibited to prevent non-contiguous iteration. " .
-                "Use getByKeys() for relations."
-            );
-        }
-
         // 3. Validate orderBy: same column, asc or desc only.
         $orderColumn = $this->orderBy !== null ? $this->unqualifiedColumn($this->orderBy) : null;
         $orderDir = $this->orderBy !== null ? strtolower($this->orderDirection) : null;
@@ -1027,6 +1029,32 @@ class Builder
             throw new \RuntimeException(
                 "Tarantool orderBy() must match where() column. Got where [{$column}] and orderBy [{$orderColumn}]."
             );
+        }
+
+        // 2b. Multi-ID: list value with '=' -> delegate to getByKeys().
+        // Same path as relations: one select per key, column allowlisted,
+        // values as bound args, returns Collection.
+        if (is_array($value)) {
+            if ($operator !== '=' || ! array_is_list($value)) {
+                throw new \RuntimeException(
+                    "Tarantool strict standard enforced: Array value for where() must be a list of IDs with '=' operator."
+                );
+            }
+            if ($value === []) {
+                return collect([]);
+            }
+            $results = $this->getByKeys($column, array_values($value));
+            if ($orderDir === 'desc') {
+                $results = $results->reverse()->values();
+            }
+            $effOffset = $this->offset ?? 0;
+            if ($effOffset !== 0 || $this->limit !== null) {
+                $results = $results->slice($effOffset, $this->limit)->values();
+            }
+            if ($this->isFirstCall) {
+                $results = $results->slice(0, 1)->values();
+            }
+            return $results;
         }
 
         // 4. Mismatched 4: range direction opposite to order direction.
@@ -1089,8 +1117,8 @@ class Builder
             if ($this->isFirstCall) {
                 $rows = array_slice($rows, 0, 1);
             }
-            // Normal path returns a plain array (call() path returns a Collection).
-            return $rows;
+            // FIX: get() always returns a Collection, even for 1 row.
+            return collect($rows);
         }
 
         // 8. Matched: = + asc = EQ, = + desc = REQ, > GT, >= GE, < LT, <= LE
@@ -1116,8 +1144,8 @@ class Builder
             $models[] = $this->newRecordFromRow($tuple);
         }
 
-        // Normal path returns a plain array (call() path returns a Collection).
-        return $models;
+        // FIX: get() always returns a Collection, even for 1 row.
+        return collect($models);
     }
 
     /**
@@ -1666,11 +1694,7 @@ class Builder
     }
     public function whereKey($ids)
     {
-        $key = 'id';
-
-        if (isset($this->model) && method_exists($this->model, 'getKeyName')) {
-            $key = $this->model->getKeyName();
-        }
+        $key = $this->primaryKey;
 
         if (! is_array($ids)) {
             $ids = [$ids];
@@ -1680,22 +1704,12 @@ class Builder
             return $this->where([$key => $ids[0]]);
         }
 
-        // Multiple ids - use whereIn if the builder has it
-        if (method_exists($this, 'whereIn')) {
-            return $this->whereIn($key, $ids);
-        }
-
-        // Fallback: Tarantool where() with array value
-        return $this->where([$key => $ids]);
+        return $this->whereIn($key, $ids);
     }
 
     public function whereKeyNot($ids)
     {
-        $key = 'id';
-
-        if (isset($this->model) && method_exists($this->model, 'getKeyName')) {
-            $key = $this->model->getKeyName();
-        }
+        $key = $this->primaryKey;
 
         if (! is_array($ids)) {
             $ids = [$ids];
@@ -1705,11 +1719,9 @@ class Builder
             return $this->where([$key => ['!=' => $ids[0]]]);
         }
 
-        if (method_exists($this, 'whereNotIn')) {
-            return $this->whereNotIn($key, $ids);
-        }
-
-        return $this->where([$key => ['!=' => $ids]]);
+        throw new \RuntimeException(
+            "Tarantool strict standard enforced: whereKeyNot() with multiple IDs is not supported."
+        );
     }
     public function firstOrFail($columns = ['*'])
     {

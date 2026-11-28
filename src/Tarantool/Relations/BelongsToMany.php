@@ -28,11 +28,24 @@ class BelongsToMany extends BaseBelongsToMany
 
     protected function pivotValue($row, string $key): mixed
     {
-        // Pivot rows are ReadOnlyRecord, not a Model, so try both access styles.
-        if (is_array($row)) return $row[$key] ?? null;
-        if (method_exists($row, 'getAttribute')) return $row->getAttribute($key);
-        if (isset($row[$key])) return $row[$key];
-        return $row->{$key} ?? null;
+        // Missing pivot row can come back as false, skip it.
+        if ($row === false || $row === null) {
+            return null;
+        }
+        if (is_array($row)) {
+            return $row[$key] ?? null;
+        }
+        if (is_object($row)) {
+            if (method_exists($row, 'getAttribute')) {
+                return $row->getAttribute($key);
+            }
+            if (isset($row[$key])) {
+                return $row[$key];
+            }
+            return $row->{$key} ?? null;
+        }
+
+        return null;
     }
 
     public function newPivotQuery(): Builder
@@ -56,7 +69,7 @@ class BelongsToMany extends BaseBelongsToMany
         // Single parent: pivot via where() single key is allowed.
         $pivotRows = $this->newPivotQuery()->where([$this->foreignPivotKey => $parentKey])->get();
         $relatedIds = [];
-        foreach ((array) $pivotRows as $row) {
+        foreach ($pivotRows as $row) {
             $v = $this->pivotValue($row, $this->relatedPivotKey);
             if ($v !== null) $relatedIds[] = $v;
         }
