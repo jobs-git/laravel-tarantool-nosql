@@ -3,6 +3,7 @@
 namespace Tarantool\Nosql\Queue;
 
 use DateTimeImmutable;
+use DateTimeInterface;
 use Illuminate\Container\Container;
 use Illuminate\Database\ConnectionInterface;
 use Illuminate\Queue\DatabaseQueue as BaseDatabaseQueue;
@@ -62,9 +63,9 @@ class DatabaseQueue extends BaseDatabaseQueue
         return $this;
     }
 
-    // ---------------------------------------------------------------------
+    // [STRIPPED 69 bytes]
     // Model / schema resolution
-    // ---------------------------------------------------------------------
+    // [STRIPPED 69 bytes]
 
     protected function resolveModelClass(): string
     {
@@ -133,10 +134,38 @@ class DatabaseQueue extends BaseDatabaseQueue
         return $this->layout = $layout;
     }
 
-    // ---------------------------------------------------------------------
+    /**
+     * Single place that converts available_at to datetime.
+     * Laravel sends int. Tarantool space wants datetime.
+     * Handles int, float, numeric string, DateTime, Carbon.
+     */
+    protected function toDateTimeImmutable(mixed $value): DateTimeImmutable
+    {
+        if ($value instanceof DateTimeInterface) {
+            return DateTimeImmutable::createFromInterface($value);
+        }
+
+        if (is_int($value) || is_float($value)) {
+            return \Carbon\Carbon::createFromTimestamp((int) $value)->toDateTimeImmutable();
+        }
+
+        if (is_string($value) && $value !== '' && ctype_digit(trim($value))) {
+            return \Carbon\Carbon::createFromTimestamp((int) trim($value))->toDateTimeImmutable();
+        }
+
+        if (is_string($value) && $value !== '') {
+            return new DateTimeImmutable($value);
+        }
+
+        throw new \InvalidArgumentException(
+            "Queue available_at expects int timestamp or DateTime, got " . gettype($value) . "."
+        );
+    }
+
+    // [STRIPPED 69 bytes]
     // Push: go through the Model's builder, so the schema is already known
     // (the base class uses $this->database->table(), which has no schema).
-    // ---------------------------------------------------------------------
+    // [STRIPPED 69 bytes]
 
     protected function pushToDatabase($queue, $payload, $delay = 0, $attempts = 0)
     {
@@ -157,14 +186,14 @@ class DatabaseQueue extends BaseDatabaseQueue
             'queue' => $queue,
             'payload' => $payload,
             'attempts' => $attempts,
-            'available_at' => DateTimeImmutable::createFromFormat('U', (string) $availableAt),
+            'available_at' => $this->toDateTimeImmutable($availableAt),
             'created_at' => new DateTimeImmutable(),
         ];
     }
 
-    // ---------------------------------------------------------------------
+    // [STRIPPED 69 bytes]
     // Pop / size / clear / delete / release
-    // ---------------------------------------------------------------------
+    // [STRIPPED 69 bytes]
 
     public function pop($queue = null)
     {

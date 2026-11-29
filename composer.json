@@ -1,7 +1,7 @@
 {
     "name": "local/laravel-tarantool-nosql",
     "description": "High-performance NoSQL Tarantool database driver for Laravel Eloquent",
-    "version": "1.0.0-alpha.1",
+    "version": "1.0.1-alpha.1",
     "type": "library",
     "license": "MIT",
     "autoload": {
