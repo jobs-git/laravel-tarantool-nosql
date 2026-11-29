@@ -688,8 +688,8 @@ class Blueprint extends BaseBlueprint
             $ensureIndexesLua
         );
 
-        if (method_exists($this->connection, 'evaluate')) {
-            $this->connection->evaluate($lua);
+        if (method_exists($this->connection, 'evaluateInternal')) {
+            $this->connection->evaluateInternal($lua);
         } else {
             app('tarantool.connection.tarantool')->evaluate($lua);
         }

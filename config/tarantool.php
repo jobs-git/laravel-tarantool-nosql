@@ -8,4 +8,5 @@ return [
     'username' => env('TARANTOOL_USERNAME', env('DB_USERNAME', 'tarantool')),
     'password' => env('TARANTOOL_PASSWORD', env('DB_PASSWORD', '')),
     'prefix' => env('TARANTOOL_PREFIX', env('DB_PREFIX', '')),
+    'connection_level' => env('DB_CONNECTION_LEVEL', 'basic'),
 ];

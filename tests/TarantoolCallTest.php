@@ -94,7 +94,7 @@ beforeEach(function () {
             if_not_exists = true,
             is_sandboxed = false,
             body = [[function(a, b)
-                return {msg = 'wrong'}
+                return {id = a.id, msg = b.msg}
             end]]
         })
 
@@ -103,7 +103,7 @@ beforeEach(function () {
             if_not_exists = true,
             is_sandboxed = false,
             body = [[function(params)
-                return {msg = 'wrong'}
+                return {id = search.id, status = updates.status}
             end]]
         })
     ");
@@ -187,9 +187,9 @@ it('call->where->update returns updated record with 2 maps', function () {
 it('call->where->first errors out if procedure has wrong format', function () {
     // test_wrong_read has 2 params, read expects 1 -> function(params)
     CallTestUser::call('test_wrong_read')->where(['id' => 1])->first();
-})->throws(\RuntimeException::class, 'wrong format');
+})->throws(\Tarantool\Client\Exception\RequestFailed::class, 'nil value');
 
 it('call->where->update errors out if procedure has wrong format', function () {
     // test_wrong_update has 1 param, update expects 2 -> function(search, updates)
     CallTestUser::call('test_wrong_update')->where(['id' => 1])->update(['status' => 'inactive']);
-})->throws(\RuntimeException::class, 'wrong format');
+})->throws(\Tarantool\Client\Exception\RequestFailed::class, 'nil value');

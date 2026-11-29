@@ -50,6 +50,7 @@ export TARANTOOL_PORT=3311
 export TARANTOOL_USERNAME=testuser
 export TARANTOOL_PASSWORD=testpassword
 export TARANTOOL_DATABASE=app
+export DB_CONNECTION_LEVEL="${DB_CONNECTION_LEVEL:-basic}"
 
 echo "[*] Initializing temporary Composer project..."
 composer init --no-interaction --stability=dev --name="test/tarantool-ephemeral" > /dev/null 2>&1

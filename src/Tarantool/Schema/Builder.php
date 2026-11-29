@@ -42,7 +42,7 @@ class Builder extends BaseBuilder
         $space = $this->prefixedTable($table);
         $safe = str_replace("'", "\\'", $space);
 
-        $this->connection->evaluate("
+        $this->connection->evaluateInternal("
             if box.space['{$safe}'] ~= nil then
                 box.space['{$safe}']:drop()
             end
@@ -59,7 +59,7 @@ class Builder extends BaseBuilder
         $space = $this->prefixedTable($table);
         $safe = str_replace("'", "\\'", $space);
 
-        $result = $this->connection->evaluate("
+        $result = $this->connection->evaluateInternal("
             return box.space['{$safe}'] ~= nil
         ");
 
@@ -76,7 +76,7 @@ class Builder extends BaseBuilder
         $safeTable = str_replace("'", "\\'", $space);
         $safeCol = str_replace("'", "\\'", $column);
 
-        $result = $this->connection->evaluate("
+        $result = $this->connection->evaluateInternal("
             local s = box.space['{$safeTable}']
             if s == nil then return false end
             for _, f in ipairs(s:format()) do

@@ -10,45 +10,89 @@ use Tarantool\Nosql\Queue\DatabaseFailedJobProvider;
 use Tarantool\Nosql\Support\ModelResolver;
 use Tarantool\Nosql\Validation\DatabasePresenceVerifier;
 use Tarantool\Nosql\Models\PersonalAccessToken;
+use Tarantool\Nosql\Concerns\ChecksLevel;
 
 class ServiceProvider extends BaseServiceProvider
 {
+    use ChecksLevel;
+    protected function assertLevelSupportsConfiguredFeatures(): void
+    {
+        if ($this->levelAtLeast('full')) {
+            return;
+        }
+
+        // Same trigger bootSanctum() uses.
+        if ($this->resolveAuthGuard() === 'sanctum') {
+            throw new \RuntimeException(
+                'AUTH_GUARD=sanctum needs DB_CONNECTION_LEVEL=full (current: basic). ' .
+                'Set DB_CONNECTION_LEVEL=full or change the auth guard.'
+            );
+        }
+
+        // Database queue on a Tarantool connection.
+        $queueName = config('queue.default');
+        if (config("queue.connections.{$queueName}.driver") === 'database') {
+            $dbName = config("queue.connections.{$queueName}.connection") ?? config('database.default');
+
+            if (config("database.connections.{$dbName}.driver") === 'tarantool') {
+                throw new \RuntimeException(
+                    "Queue connection '{$queueName}' uses the database driver on Tarantool, " .
+                    'which needs DB_CONNECTION_LEVEL=full (current: basic).'
+                );
+            }
+        }
+
+        // Failed-jobs provider on a Tarantool connection.
+        $failed = config('queue.failed');
+        if (is_array($failed) && ($failed['driver'] ?? null) !== 'null') {
+            $dbName = $failed['database'] ?? config('database.default');
+
+            if (config("database.connections.{$dbName}.driver") === 'tarantool') {
+                throw new \RuntimeException(
+                    "Failed jobs are stored in Tarantool connection '{$dbName}', " .
+                    'which needs DB_CONNECTION_LEVEL=full (current: basic).'
+                );
+            }
+        }
+    }
     public function register()
     {
         $this->mergeConfigFrom(
             __DIR__ . '/../../config/tarantool.php',
             'tarantool'
         );
+        if ($this->levelAtLeast('full')) {
+            // Laravel builds its validator Factory from the 'validation.presence' binding,
+            // so extending it covers $request->validate(), Validator::make() and FormRequests.
+            // Models are auto-discovered; tables with no Tarantool model fall back to the SQL verifier.
+            $this->app->extend('validation.presence', function ($verifier, $app) {
+                return new DatabasePresenceVerifier($app['db']);
+            });
 
-        // Laravel builds its validator Factory from the 'validation.presence' binding,
-        // so extending it covers $request->validate(), Validator::make() and FormRequests.
-        // Models are auto-discovered; tables with no Tarantool model fall back to the SQL verifier.
-        $this->app->extend('validation.presence', function ($verifier, $app) {
-            return new DatabasePresenceVerifier($app['db']);
-        });
+            // queue.failer is a provider instance, not a manager, so it has no extend() method.
+            // Extend the binding itself. Return the Tarantool failer only when the
+            // failed-jobs connection is Tarantool, otherwise return the original failer.
+            $this->app->extend('queue.failer', function ($failer, $app) {
+                $failed = $app['config']['queue.failed'] ?? [];
+                $connectionName = $failed['database'] ?? $app['config']['database.default'];
 
-        // queue.failer is a provider instance, not a manager, so it has no extend() method.
-        // Extend the binding itself. Return the Tarantool failer only when the
-        // failed-jobs connection is Tarantool, otherwise return the original failer.
-        $this->app->extend('queue.failer', function ($failer, $app) {
-            $failed = $app['config']['queue.failed'] ?? [];
-            $connectionName = $failed['database'] ?? $app['config']['database.default'];
+                try {
+                    $connection = $app['db']->connection($connectionName);
+                } catch (\Throwable $e) {
+                    return $failer;
+                }
 
-            try {
-                $connection = $app['db']->connection($connectionName);
-            } catch (\Throwable $e) {
+                if ($connection instanceof Connection) {
+                    return new DatabaseFailedJobProvider(
+                        new ModelResolver,
+                        $failed['table'] ?? 'failed_jobs'
+                    );
+                }
+
                 return $failer;
-            }
+            });
+        }
 
-            if ($connection instanceof Connection) {
-                return new DatabaseFailedJobProvider(
-                    new ModelResolver,
-                    $failed['table'] ?? 'failed_jobs'
-                );
-            }
-
-            return $failer;
-        });
     }
 
     public function boot()
@@ -83,18 +127,8 @@ class ServiceProvider extends BaseServiceProvider
             return new Connection($config, $name);
         });
 
-        // Queue must be after DB::extend, so the Tarantool driver exists
-        // when the queue tries to resolve its connection.
-        // QueueManager calls this resolver with 0 args, it must return a Connector.
-        // Connector::connect($config) is the one that gets $config.
-        $this->app['queue']->extend('database', function () {
-            return new DatabaseConnector($this->app['db']);
-        });
-
-        // If the validator factory was already built before this provider booted,
-        // swap the verifier on the live instance too.
-        if ($this->app->resolved('validator')) {
-            $this->app['validator']->setPresenceVerifier($this->app['validation.presence']);
+        if (! $this->shouldSkipLevelAssertion()) {
+            $this->assertLevelSupportsConfiguredFeatures();
         }
 
         if ($this->app->runningInConsole()) {
@@ -107,7 +141,23 @@ class ServiceProvider extends BaseServiceProvider
             ]);
         }
 
-        $this->bootSanctum();
+        if ($this->levelAtLeast('full')) {
+            // Queue must be after DB::extend, so the Tarantool driver exists
+            // when the queue tries to resolve its connection.
+            // QueueManager calls this resolver with 0 args, it must return a Connector.
+            // Connector::connect($config) is the one that gets $config.
+            $this->app['queue']->extend('database', function () {
+                return new DatabaseConnector($this->app['db']);
+            });
+
+            // If the validator factory was already built before this provider booted,
+            // swap the verifier on the live instance too.
+            if ($this->app->resolved('validator')) {
+                $this->app['validator']->setPresenceVerifier($this->app['validation.presence']);
+            }
+
+            $this->bootSanctum();
+        }
     }
 
     protected function bootSanctum(): void
@@ -190,5 +240,23 @@ class ServiceProvider extends BaseServiceProvider
         }
 
         return $env;
+    }
+    protected function shouldSkipLevelAssertion(): bool
+    {
+        if (! $this->app->runningInConsole()) {
+            return false;
+        }
+
+        $command = $_SERVER['argv'][1] ?? '';
+
+        return in_array($command, [
+            'tarantool:migrate',
+            'package:discover',
+            'config:cache',
+            'config:clear',
+            'optimize:clear',
+            'list',
+            'help',
+        ], true);
     }
 }

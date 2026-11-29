@@ -12,6 +12,7 @@ return [
             'password' => env('DB_PASSWORD', ''),
             'database' => env('DB_DATABASE', 'app'),
             'prefix' => '',
+            'connection_level' => env('DB_CONNECTION_LEVEL', 'basic'),
         ],
 
         'sqlite' => [

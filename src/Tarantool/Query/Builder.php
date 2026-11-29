@@ -7,6 +7,7 @@ use Tarantool\Client\Schema\Operations;
 use Tarantool\Nosql\Connection;
 use Tarantool\Nosql\ReadOnlyRecord;
 use Tarantool\Nosql\Support\Decimal;
+use Tarantool\Nosql\Concerns\ChecksLevel;
 
 /**
  * Standardized Database Query Examples:
@@ -43,6 +44,7 @@ use Tarantool\Nosql\Support\Decimal;
  */
 class Builder
 {
+    use ChecksLevel;
     protected Connection $connection;
     protected string $table;
     protected string $primaryKey;
@@ -58,7 +60,6 @@ class Builder
     protected ?string $procedure = null;
     protected ?string $orderBy = null;
     protected string $orderDirection = 'asc';
-    protected static array $procedureSignatureCache = [];
 
     /** @var array<string,string> column => cast */
     protected array $casts = [];
@@ -164,21 +165,11 @@ class Builder
     }
     protected function ensureSchema(): void
     {
-        if ($this->schema !== []) {
-            return;
-        }
-
-        $client = $this->connection->getTarantoolClient();
-        $escaped = addslashes($this->table);
-        $info = $client->evaluate("local f = box.space['{$escaped}']:format(); local t = {}; for _, field in ipairs(f) do t[#t+1] = field.name end; return t");
-        $names = is_array($info) ? ($info[0] ?? $info) : [];
-
-        if (is_array($names) && isset($names[0]) && is_array($names[0])) {
-            $names = $names[0];
-        }
-
-        if (is_array($names) && $names !== []) {
-            $this->schema = array_values(array_map('strval', $names));
+        if ($this->schema === []) {
+            throw new \RuntimeException(
+                "Tarantool strict standard enforced: no \$schema declared for space '{$this->table}'. " .
+                "Declare it on the Model."
+            );
         }
     }
 
@@ -797,6 +788,12 @@ class Builder
      */
     public function where($conditions)
     {
+        if (func_num_args() !== 1) {
+            throw new \InvalidArgumentException(
+                "Tarantool strict standard enforced: update() takes exactly one associative array of changes, " .
+                "e.g. where(['id' => \$id])->update(['status' => 'active']). Got " . func_num_args() . " arguments."
+            );
+        }
         $this->ensureSchema();
         if ($this->whereCalled) {
             throw new \BadMethodCallException(
@@ -830,7 +827,11 @@ class Builder
                 // Otherwise a list like [601, 603] for multi-ID - keep it whole.
                 // get() delegates it to getByKeys(). update()/delete() still throw for it.
             }
-
+            // Multi-point lookup (list of keys) needs full.
+            // Procedure args are bound params, not lookups, so call()->where() stays allowed.
+            if (is_array($value) && $this->procedure === null) {
+                $this->ensureLevel('full');
+            }
             $this->wheres[$column] = [
                 'value' => $value,
                 'operator' => $operator,
@@ -850,84 +851,6 @@ class Builder
     }
 
     /**
-     * STRICT: No fallback to primary index. Ever.
-     */
-    protected function assertIndexExists(string $column): void
-    {
-        $column = $this->unqualifiedColumn($column);
-        if ($column === $this->primaryKey) {
-            return;
-        }
-
-        $client = $this->connection->getTarantoolClient();
-
-        $escapedTable = addslashes($this->table);
-        $escapedColumn = addslashes($column);
-
-        $info = $client->evaluate("return box.space['{$escapedTable}'].index['{$escapedColumn}'] ~= nil");
-        $exists = is_array($info) ? ($info[0] ?? $info) : $info;
-
-        if (! $exists) {
-            throw new \RuntimeException(
-                "Tarantool strict standard enforced: No index '{$column}' on space '{$this->table}'. " .
-                "Builder will NOT fallback to primary index '{$this->primaryKey}'. " .
-                "Add index '{$column}' on '{$this->table}' or use a procedure: " .
-                "Model::call('procedure')->where(['{$column}' => \$value])->first(). " .
-                "Tried: where(['{$column}' => ...])->get()/first()"
-            );
-        }
-    }
-
-    /**
-     * First part type of an index: 'unsigned', 'string', etc. Null if unknown.
-     */
-    protected function getIndexPartType(string $column): ?string
-    {
-        $column = $this->unqualifiedColumn($column);
-        $client = $this->connection->getTarantoolClient();
-        $escapedTable = addslashes($this->table);
-
-        $indexName = $column === $this->primaryKey ? 'primary' : addslashes($column);
-        $info = $client->evaluate("local idx = box.space['{$escapedTable}'].index['{$indexName}']; if idx == nil then return nil end; return idx.parts[1].type");
-        $type = is_array($info) ? ($info[0] ?? null) : $info;
-
-        return is_string($type) ? $type : null;
-    }
-
-    /**
-     * STRICT type check: don't let Tarantool give cryptic "expected unsigned".
-     */
-    protected function assertKeyType(string $column, mixed $value): void
-    {
-        if (! is_string($value) && ! is_int($value)) {
-            return;
-        }
-
-        $type = $this->getIndexPartType($column);
-        if ($type === null) {
-            return;
-        }
-
-        $isUnsigned = in_array($type, ['unsigned', 'integer'], true);
-        $isString = $type === 'string';
-
-        if ($isUnsigned && is_string($value)) {
-            throw new \InvalidArgumentException(
-                "Tarantool strict standard enforced: Field '{$column}' on '{$this->table}' expects {$type} int, got string '{$value}'. " .
-                "Cast to (int) before where(): where(['{$column}' => (int) \$value]). " .
-                "Builder will not coerce string -> int."
-            );
-        }
-
-        if ($isString && is_int($value)) {
-            throw new \InvalidArgumentException(
-                "Tarantool strict standard enforced: Field '{$column}' on '{$this->table}' expects string, got int {$value}. " .
-                "Cast to (string) before where(): where(['{$column}' => (string) \$value])."
-            );
-        }
-    }
-
-    /**
      * Run the query and return a Collection of Models.
      */
     public function get($columns = ['*'])
@@ -935,7 +858,6 @@ class Builder
         $this->ensureSchema();
         // 1. Procedure path: call() -> where() -> get() / first()
         if ($this->procedure !== null) {
-            $this->validateProcedure($this->procedure, 1);
 
             if (! $this->whereCalled) {
                 throw new \RuntimeException(
@@ -1080,10 +1002,8 @@ class Builder
         $effectiveOffset = $this->offset ?? 0;
 
         // 6. Build criteria.
-        $this->assertIndexExists($column);
         $indexName = ($column === $this->primaryKey) ? 'primary' : $column;
         $normalized = $this->normalizeValueForWrite($column, $value);
-        $this->assertKeyType($column, $normalized);
 
         $client = $this->connection->getTarantoolClient();
         $space = $client->getSpace($this->table);
@@ -1167,6 +1087,7 @@ class Builder
 
     public function getByKeys(string $column, array $keys): \Illuminate\Support\Collection
     {
+        $this->ensureLevel('full');
         $column = $this->unqualifiedColumn($column);
         if (! in_array($column, $this->schema, true)) {
             throw new \RuntimeException("Column [{$column}] is not in schema for [{$this->table}].");
@@ -1177,7 +1098,7 @@ class Builder
         $normalized = [];
         foreach ($keys as $k) $normalized[] = $this->normalizeValueForWrite($column, $k);
         $indexName = ($column === $this->primaryKey) ? 'primary' : $column;
-        $this->assertIndexExists($column);
+
         $space = $this->connection->getTarantoolClient()->getSpace($this->table);
         $models = [];
         foreach ($normalized as $key) {
@@ -1225,6 +1146,12 @@ class Builder
      */
     public function call(string $procedure)
     {
+        if (func_num_args() !== 1) {
+            throw new \InvalidArgumentException(
+                "Tarantool strict standard enforced: update() takes exactly one associative array of changes, " .
+                "e.g. where(['id' => \$id])->update(['status' => 'active']). Got " . func_num_args() . " arguments."
+            );
+        }
         if (! preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $procedure)) {
             throw new \InvalidArgumentException("Invalid procedure name: {$procedure}");
         }
@@ -1234,106 +1161,22 @@ class Builder
     }
 
     /**
-     * Validate that a procedure has the expected number of params.
-     * Read (first/get): 1 map -> function(params)
-     * Write (update): 2 maps -> function(search, updates)
-     */
-    protected function validateProcedure(string $procedure, int $expectedParams): void
-    {
-        if (isset(self::$procedureSignatureCache[$procedure])) {
-            $cached = self::$procedureSignatureCache[$procedure];
-            if ($cached['unknown'] ?? false) {
-                return;
-            }
-            $actual = $cached['nparams'];
-            $isVararg = $cached['isvararg'] ?? false;
-            if ($isVararg) {
-                return;
-            }
-            if ($actual !== $expectedParams) {
-                throw new \RuntimeException($this->wrongProcedureFormatMessage($procedure, $expectedParams, $actual));
-            }
-            return;
-        }
-
-        $client = $this->connection->getTarantoolClient();
-
-        $info = $client->evaluate("
-            local name = '{$procedure}'
-            -- 1. Global function defined in Lua file
-            local f = _G[name]
-            if f ~= nil then
-                local ok, info = pcall(debug.getinfo, f, 'u')
-                if ok and info ~= nil then
-                    return {exists = true, nparams = info.nparams, isvararg = info.isvararg}
-                end
-            end
-            -- 2. Stored function via box.schema.func.create({body=...})
-            local t = box.space._func.index.name:get(name)
-            if t == nil then return {exists = false} end
-            local body = t[6] or t.body
-            if body == nil or body == '' then return {exists = true, unknown = true} end
-            local params_str = body:match('function%s*%(([^%)]*)%)')
-            if params_str == nil then return {exists = true, unknown = true} end
-            params_str = params_str:gsub('%s+', '')
-            if params_str == '' then return {exists = true, nparams = 0, isvararg = false} end
-            if params_str:find('%.%.%.') then return {exists = true, nparams = 0, isvararg = true} end
-            local count = 1
-            for _ in params_str:gmatch(',') do count = count + 1 end
-            return {exists = true, nparams = count, isvararg = false}
-        ");
-
-        $data = [];
-        if (is_array($info)) {
-            $data = $info[0] ?? $info;
-            if (! is_array($data)) {
-                $data = [];
-            }
-        }
-
-        if (($data['exists'] ?? false) === false) {
-            throw new \RuntimeException("Stored procedure '{$procedure}' does not exist.");
-        }
-
-        if (! empty($data['unknown'])) {
-            self::$procedureSignatureCache[$procedure] = ['unknown' => true];
-            return;
-        }
-
-        $actual = (int) ($data['nparams'] ?? 0);
-        $isVararg = ! empty($data['isvararg']);
-        self::$procedureSignatureCache[$procedure] = ['nparams' => $actual, 'isvararg' => $isVararg];
-
-        if ($isVararg) {
-            return;
-        }
-
-        if ($actual !== $expectedParams) {
-            throw new \RuntimeException($this->wrongProcedureFormatMessage($procedure, $expectedParams, $actual));
-        }
-    }
-
-    protected function wrongProcedureFormatMessage(string $procedure, int $expected, int $actual): string
-    {
-        return "Stored procedure '{$procedure}' is in the wrong format. " .
-            "Expected {$expected} param(s) but it was defined with {$actual}. " .
-            ($expected === 1
-                ? "For call->where->first() / get(), use: function(params)"
-                : "For call->where->update(), use: function(search, updates)");
-    }
-
-    /**
      * Execute a strict exact-match update.
      * If call() was used: search+update procedure, 2 maps, returns record|null.
      * Otherwise: per-tuple update by primary key, returns bool.
      */
     public function update(array $values): mixed
     {
+        if (func_num_args() !== 1) {
+            throw new \InvalidArgumentException(
+                "Tarantool strict standard enforced: update() takes exactly one associative array of changes, " .
+                "e.g. where(['id' => \$id])->update(['status' => 'active']). Got " . func_num_args() . " arguments."
+            );
+        }
         $values = $this->applyUpdateTimestamps($values);
 
         // Procedure path: call -> where -> update()
         if ($this->procedure !== null) {
-            $this->validateProcedure($this->procedure, 2);
 
             if (! $this->whereCalled) {
                 throw new \RuntimeException(
@@ -1505,7 +1348,6 @@ class Builder
     {
         // Procedure path: call -> where -> delete()
         if ($this->procedure !== null) {
-            $this->validateProcedure($this->procedure, 1);
 
             if (! $this->whereCalled) {
                 throw new \RuntimeException(
@@ -1650,33 +1492,13 @@ class Builder
 
     public function insertGetId(array $values, $sequence = null)
     {
-        if (isset($values['uuid'])) {
-            $this->create($values);
+        $record = $this->create($values);
 
-            return $values['uuid'];
-        }
+        $key = isset($values['uuid']) ? 'uuid' : $this->primaryKey;
 
-        if (! isset($values['id'])) {
-            $values['id'] = $this->nextId();
-        }
-
-        $this->create($values);
-
-        return $values['id'];
-    }
-
-    protected function nextId(): int
-    {
-        $client = $this->connection->getTarantoolClient();
-        $escapedTable = addslashes($this->table);
-        $info = $client->evaluate("local m = box.space['{$escapedTable}'].index.primary:max(); if m == nil then return nil end; return m[1]");
-        $max = is_array($info) ? ($info[0] ?? null) : $info;
-
-        if ($max === null) {
-            return 1;
-        }
-
-        return (int) $max + 1;
+        return $record instanceof \Illuminate\Database\Eloquent\Model
+            ? $record->getAttribute($key)
+            : $record[$key];
     }
 
     public function lockForUpdate()

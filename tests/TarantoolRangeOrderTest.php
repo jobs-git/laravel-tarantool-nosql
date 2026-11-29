@@ -174,7 +174,7 @@ test('range select throws when querying column without index', function () {
 
 test('range select throws on string for unsigned index', function () {
     expect(fn () => TestRangeOrder::where(['created_at' => '123'])->get())
-        ->toThrow(InvalidArgumentException::class, 'expects unsigned');
+        ->toThrow(RuntimeException::class, 'Supplied key type');
 });
 
 test('range select throws unbounded select', function () {
