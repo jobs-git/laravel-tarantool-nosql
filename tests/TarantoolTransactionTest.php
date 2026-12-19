@@ -33,6 +33,7 @@ beforeEach(function () {
     ");
 
     Schema::create('transaction_items', function (Blueprint $table) {
+        $table->engine = 'vinyl';
         $table->id('id');
         $table->string('name');
         $table->string('value')->nullable();

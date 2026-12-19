@@ -12,6 +12,8 @@ use Tarantool\Nosql\Schema\Grammar;
 use Tarantool\Nosql\Support\DateTimeExtension;
 use Tarantool\Nosql\Support\DecimalExtension;
 use Tarantool\Nosql\Concerns\ChecksLevel;
+use Tarantool\Nosql\Support\StreamPacker;
+use Tarantool\Nosql\Support\TransactionRequest;
 
 class Connection extends BaseConnection
 {
@@ -20,6 +22,10 @@ class Connection extends BaseConnection
     protected $transactionStream = null;
     protected $transactionBuffer = []; // array of Closure
     protected $useBufferedTransaction = false;
+    private ?StreamPacker $streamPacker = null;
+    private int $tarantoolTransactionLevel = 0;
+    private bool $tarantoolRollbackOnly = false;
+    private array $tarantoolAfterCommitCallbacks = [];
 
     public function __construct(array $config, $name = '')
     {
@@ -30,13 +36,15 @@ class Connection extends BaseConnection
 
         $uri = "tcp://" . ($config['host'] ?? '127.0.0.1') . ":" . ($config['port'] ?? 3301);
 
-        $packer = PurePacker::fromExtensions(new DateTimeExtension(), new DecimalExtension());
+        $this->streamPacker = new StreamPacker(
+            PurePacker::fromExtensions(new DateTimeExtension(), new DecimalExtension())
+        );
 
         $this->client = Client::fromOptions([
             'uri'      => $uri,
             'username' => $config['username'] ?? null,
             'password' => $config['password'] ?? null,
-        ], $packer);
+        ], $this->streamPacker);
     }
 
     public function getPdo() { return null; }
@@ -173,109 +181,196 @@ class Connection extends BaseConnection
         return $result;
     }
 
-    public function beginTransaction()
+    public function transaction(\Closure $callback, $attempts = 1)
     {
-        $this->ensureLevel('full');
-        if ($this->transactions === 0) {
-            $stream = $this->openTransactionStream();
-
-            if ($stream !== null) {
-                $this->transactionStream = $stream;
-                $this->useBufferedTransaction = false;
-                $this->evaluate('return box.begin()');
-            } else {
-                $this->transactionStream = null;
-                $this->useBufferedTransaction = true;
-                $this->transactionBuffer = [];
+        if ($this->tarantoolTransactionLevel > 0) {
+            try {
+                return $callback($this);
+            } catch (\Throwable $e) {
+                $this->tarantoolRollbackOnly = true;
+                throw $e;
             }
         }
 
-        $this->transactions++;
+        $attempts = max(1, (int) $attempts);
+
+        for ($attempt = 1; $attempt <= $attempts; $attempt++) {
+            $this->beginTransaction();
+
+            try {
+                $result = $callback($this);
+            } catch (\Throwable $e) {
+                $this->rollBackQuietly();
+
+                if ($attempt < $attempts && $this->isTransactionConflict($e)) {
+                    usleep(random_int(5000, 20000));
+                    continue;
+                }
+
+                throw $e;
+            }
+
+            try {
+                $this->commit();
+            } catch (\Throwable $e) {
+                $this->rollBackQuietly();
+
+                if ($attempt < $attempts && $this->isTransactionConflict($e)) {
+                    usleep(random_int(5000, 20000));
+                    continue;
+                }
+
+                throw $e;
+            }
+
+            return $result;
+        }
+    }
+
+    public function beginTransaction()
+    {
+        if ($this->tarantoolTransactionLevel > 0) {
+            $this->tarantoolTransactionLevel++;
+            return;
+        }
+
+        $client = $this->getTarantoolClient();
+
+        if ($this->streamPacker === null) {
+            throw new \LogicException('StreamPacker is not wired into the Tarantool client.');
+        }
+
+        $this->streamPacker->setStreamId(1);
+
+        try {
+            $timeout = (float) ($this->getConfig('transaction_timeout') ?? 30);
+            $client->getHandler()->handle(
+                TransactionRequest::begin($timeout > 0 ? $timeout : 30.0)
+            );
+        } catch (\Throwable $e) {
+            $this->streamPacker->setStreamId(null);
+            throw $e;
+        }
+
+        $this->tarantoolTransactionLevel = 1;
+        $this->tarantoolRollbackOnly = false;
+        $this->fireTransactionEvent('beganTransaction');
     }
 
     public function commit()
     {
-        if ($this->transactions === 0) {
+        if ($this->tarantoolTransactionLevel === 0) {
             return;
         }
 
-        $this->transactions--;
-
-        if ($this->transactions !== 0) {
+        if ($this->tarantoolTransactionLevel > 1) {
+            $this->tarantoolTransactionLevel--;
             return;
         }
 
-        if ($this->useBufferedTransaction) {
-            $buffer = $this->transactionBuffer;
-            $this->transactionBuffer = [];
-            $this->useBufferedTransaction = false;
-
-            foreach ($buffer as $fn) {
-                $fn();
+        if ($this->tarantoolRollbackOnly
+            || ($this->streamPacker !== null && $this->streamPacker->hasFailed())) {
+            try {
+                $this->rollBack(0);
+            } catch (Throwable) {
             }
 
-            if (method_exists($this->client, 'flushSpaces')) {
-                // Flush once after replay, spaces may have been created.
-                // Keep your existing flush logic if you need per-op flush.
-            }
-
-            return;
+            throw new \RuntimeException(
+                'Tarantool transaction was rolled back because it was marked rollback-only or a request failed inside it.'
+            );
         }
+
+        $callbacks = $this->tarantoolAfterCommitCallbacks;
 
         try {
-            $this->evaluate('return box.commit()');
-        } finally {
-            $this->transactionStream = null;
+            $this->getTarantoolClient()->getHandler()->handle(TransactionRequest::commit());
+        } catch (\Throwable $e) {
+            $this->clearTransactionState();
+            throw $e;
+        }
+
+        $this->clearTransactionState();
+        $this->fireTransactionEvent('committed');
+
+        foreach ($callbacks as $callback) {
+            $callback();
         }
     }
 
     public function rollBack($toLevel = null)
     {
-        if ($this->transactions === 0) {
+        if ($this->tarantoolTransactionLevel === 0) {
             return;
         }
 
-        $target = $toLevel ?? $this->transactions - 1;
+        $toLevel = $toLevel === null ? $this->tarantoolTransactionLevel - 1 : (int) $toLevel;
 
-        if ($target > 0) {
-            $this->transactions = $target;
-
+        if ($toLevel < 0 || $toLevel >= $this->tarantoolTransactionLevel) {
             return;
         }
 
-        if ($this->useBufferedTransaction) {
-            $this->transactionBuffer = [];
-            $this->useBufferedTransaction = false;
-            $this->transactions = 0;
-
+        if ($toLevel > 0) {
+            $this->tarantoolRollbackOnly = true;
+            $this->tarantoolTransactionLevel = $toLevel;
             return;
         }
 
         try {
-            $this->evaluate('return box.rollback()');
+            if ($this->streamPacker !== null && $this->streamPacker->getStreamId() !== null) {
+                $this->getTarantoolClient()->getHandler()->handle(TransactionRequest::rollBack());
+            }
         } finally {
-            $this->transactions = 0;
-            $this->transactionStream = null;
+            $this->clearTransactionState();
+            $this->fireTransactionEvent('rollingBack');
         }
     }
 
-    public function transaction(\Closure $callback, $attempts = 1)
+    public function transactionLevel()
     {
-        for ($i = 1; $i <= $attempts; $i++) {
-            $this->beginTransaction();
+        return $this->tarantoolTransactionLevel;
+    }
 
-            try {
-                $result = $callback($this);
-                $this->commit();
+    public function afterCommit($callback)
+    {
+        if ($this->tarantoolTransactionLevel > 0) {
+            $this->tarantoolAfterCommitCallbacks[] = $callback;
+            return;
+        }
 
-                return $result;
-            } catch (\Throwable $e) {
-                $this->rollBack();
+        $callback();
+    }
 
-                if ($i >= $attempts) {
-                    throw $e;
-                }
+    private function rollBackQuietly(): void
+    {
+        try {
+            if ($this->tarantoolTransactionLevel > 0) {
+                $this->rollBack(0);
             }
+        } catch (Throwable) {
+        }
+    }
+
+    private function clearTransactionState(): void
+    {
+        $this->tarantoolTransactionLevel = 0;
+        $this->tarantoolRollbackOnly = false;
+        $this->tarantoolAfterCommitCallbacks = [];
+        $this->streamPacker?->setStreamId(null);
+    }
+
+    private function isTransactionConflict(\Throwable $e): bool
+    {
+        $message = strtolower($e->getMessage());
+
+        return str_contains($message, 'aborted by conflict')
+            || str_contains($message, 'aborted due to conflict')
+            || str_contains($message, 'transaction conflict');
+    }
+
+    private function fireTransactionEvent(string $event): void
+    {
+        if (method_exists($this, 'fireConnectionEvent')) {
+            $this->fireConnectionEvent($event);
         }
     }
 

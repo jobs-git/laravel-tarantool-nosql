@@ -178,12 +178,6 @@ class Blueprint extends BaseBlueprint
 
     public function uuid($column = 'id'): Fluent
     {
-        if ($this->primaryKeyDefined) {
-            throw new \LogicException("A primary key has already been defined for this space.");
-        }
-        $this->primaryKey = $column;
-        $this->primaryKeyDefined = true;
-
         return $this->addTarantoolColumn('uuid', $column);
     }
 
@@ -532,6 +526,20 @@ class Blueprint extends BaseBlueprint
     public function executeCreation(): void
     {
         $this->syncFromFluent();
+
+        $hasIdColumn = false;
+        foreach ($this->tarantoolColumns as $col) {
+            if ($col['name'] === 'id') {
+                $hasIdColumn = true;
+                break;
+            }
+        }
+
+        if (! $this->primaryKeyDefined && ! $hasIdColumn) {
+            throw new \LogicException(
+                'A primary key must be defined for this space because Tarantool requires a unique primary index on every space. Use $table->id(), chain ->primary() on a column, or define an "id" column.'
+            );
+        }
 
         $formatEntries = [];
         foreach ($this->tarantoolColumns as $col) {
