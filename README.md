@@ -23,7 +23,7 @@ This is **not** an SQL driver. Laravel believes it is talking to a query builder
 
 **Per-request cost.** An `evaluate` transmits the script body and incurs parse and compile on every call. A stored procedure call transmits only the function name and arguments, and the function is compiled once. For a low-latency in-memory store, the per-call overhead of `evaluate` is avoidable.
 
-`DB_CONNECTION_LEVEL=basic` is an allowlist built on this distinction. It permits operations that use only bound arguments: `select` (point and iterator ranges), `insert`, `update`, `delete`, and `call()` of existing procedures. No Lua is built in PHP. `DB_CONNECTION_LEVEL=full` additionally permits operations implemented with `evaluate`: multi-key lookup, relations, transactions, Sanctum, the database queue and validation.
+`DB_CONNECTION_LEVEL=basic` is an allowlist built on this distinction. It permits operations that use only bound arguments: `select` (point and iterator ranges), `insert`, `update`, `delete`, and `call()` of existing procedures. No Lua is built in PHP. `DB_CONNECTION_LEVEL=full` additionally permits operations implemented with `evaluate`: multi-key lookup, relations, Sanctum, the database queue and validation.
 
 The default is `basic` (fail closed). Raising the level is an explicit, per-environment configuration change.
 
@@ -180,7 +180,7 @@ There are only two levels. Any other value is treated as `basic`.
 | Multi-key lookup `where(['id' => [1, 2, 3]])` | ❌ | ✅ |
 | Eager loading, many-to-many, through and morph-one/many relations | ❌ | ✅ |
 | `evaluate()` / `Model::raw()` | ❌ | ✅ |
-| Transactions | ❌ | ✅ |
+| Transactions | ✅ | ✅ |
 | Sanctum, database queue, failed jobs, validation (`exists:` / `unique:`) | ❌ | ✅ |
 
 `basic` only runs operations that use bound arguments: no Lua is ever built in PHP. `full` additionally allows operations that run Lua through `evaluate()`.

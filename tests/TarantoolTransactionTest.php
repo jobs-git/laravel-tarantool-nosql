@@ -27,10 +27,7 @@ class TransactionItem extends Model
 }
 
 beforeEach(function () {
-    Capsule::connection()->evaluate("
-        local s = box.space['app_transaction_items']
-        if s ~= nil then s:drop() end
-    ");
+    Schema::dropIfExists('transaction_items');
 
     Schema::create('transaction_items', function (Blueprint $table) {
         $table->engine = 'vinyl';
@@ -51,10 +48,7 @@ afterEach(function () {
     } catch (\Throwable $e) {
     }
 
-    Capsule::connection()->evaluate("
-        local s = box.space['app_transaction_items']
-        if s ~= nil then s:drop() end
-    ");
+    Schema::dropIfExists('transaction_items');
 });
 
 function getTransactionItemValue(int $id = 1): ?string
