@@ -1,7 +1,7 @@
 {
     "name": "local/laravel-tarantool-nosql",
     "description": "High-performance NoSQL Tarantool database driver for Laravel Eloquent",
-    "version": "1.0.6-alpha.1",
+    "version": "1.0.7-alpha.1",
     "type": "library",
     "license": "MIT",
     "autoload": {
@@ -20,10 +20,16 @@
         }
     },
     "require": {
-        "php": "^8.1",
-        "illuminate/database": "^10.0|^11.0|^12.0",
-        "tarantool/client": "^0.9.0|^0.10|^0.11",
-        "illuminate/validation": "^10.0|^11.0|^12.0",
-        "illuminate/queue": "^10.0|^11.0|^12.0"
+        "php": "^8.2",
+        "illuminate/database": "^12.0",
+        "illuminate/queue": "^12.0",
+        "illuminate/validation": "^12.0",
+        "tarantool/client": "^0.9.0|^0.10|^0.11"
+    },
+    "require-dev": {
+        "pestphp/pest": "^3.0"
+    },
+    "scripts": {
+        "test": "vendor/bin/pest"
     }
 }

@@ -1,0 +1,71 @@
+name: run-tests
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: P${{ matrix.php }} - ${{ matrix.dependency-version }}
+    runs-on: ubuntu-latest
+    env:
+      DB_CONNECTION: tarantool
+      DB_HOST: 127.0.0.1
+      DB_PORT: '3311'
+      DB_USERNAME: testuser
+      DB_PASSWORD: testpassword
+      DB_DATABASE: app
+      DB_CONNECTION_LEVEL: full
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.2', '8.3', '8.4', '8.5']
+        dependency-version: [prefer-stable]
+        include:
+          - php: '8.2'
+            dependency-version: prefer-lowest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: mbstring, xml, ctype, json, tokenizer, openssl, fileinfo, bcmath
+          coverage: none
+          tools: composer:v2
+
+      - name: Install dependencies
+        run: composer update --${{ matrix.dependency-version }} --no-interaction --no-progress --prefer-dist
+
+      - name: Start Tarantool
+        run: |
+          docker run -d --name tarantool \
+            -p 3311:3301 \
+            -w /tmp \
+            -v "$PWD/.github/tarantool/init.lua:/opt/tarantool/init.lua:ro" \
+            --entrypoint tarantool \
+            tarantool/tarantool:3.1.0 /opt/tarantool/init.lua
+          for i in $(seq 1 30); do
+            if docker logs tarantool 2>&1 | grep -q 'tarantool ready'; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs tarantool
+          exit 1
+
+      - name: Run tests
+        run: vendor/bin/pest
+
+      - name: Tarantool logs
+        if: failure()
+        run: docker logs tarantool

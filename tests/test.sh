@@ -28,7 +28,8 @@ box.cfg{
     vinyl_dir = '$TEMP_DIR',
     memtx_dir = '$TEMP_DIR',
     wal_dir = '$TEMP_DIR',
-    background = false
+    background = false,
+    memtx_use_mvcc_engine = true
 }
 if not box.schema.user.exists('testuser') then
     box.schema.user.create('testuser', {password = 'testpassword'})

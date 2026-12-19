@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<phpunit bootstrap="vendor/autoload.php" colors="true">
+    <testsuites>
+        <testsuite name="Test Suite">
+            <directory>tests</directory>
+        </testsuite>
+    </testsuites>
+    <php>
+        <env name="DB_CONNECTION" value="tarantool" force="true" />
+        <env name="DB_HOST" value="127.0.0.1" force="true" />
+        <env name="DB_PORT" value="3311" force="true" />
+        <env name="DB_USERNAME" value="testuser" force="true" />
+        <env name="DB_PASSWORD" value="testpassword" force="true" />
+        <env name="DB_DATABASE" value="app" force="true" />
+    </php>
+</phpunit>

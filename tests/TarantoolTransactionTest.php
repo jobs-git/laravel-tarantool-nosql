@@ -225,3 +225,36 @@ test('DB::transaction forwards to the default connection', function () {
         Facade::setFacadeApplication($origApp);
     }
 });
+
+test('model getConnection transaction covers model writes', function () {
+    expect((new TransactionItem)->getConnection())->toBe(Capsule::connection());
+
+    $write = function () {
+        TransactionItem::where(['id' => 1])->update(['value' => 'new']);
+
+        expect(Capsule::connection()->transactionLevel())->toBe(1);
+
+        return 'ok';
+    };
+
+    $result = (new TransactionItem)->getConnection()->transaction($write);
+
+    expect($result)->toBe('ok');
+    expect(Capsule::connection()->transactionLevel())->toBe(0);
+    expect(getTransactionItemValue())->toBe('new');
+
+    $write = function () {
+        TransactionItem::where(['id' => 1])->update(['value' => 'rolled-back']);
+
+        throw new \RuntimeException('fail');
+    };
+
+    try {
+        (new TransactionItem)->getConnection()->transaction($write);
+    } catch (\RuntimeException $e) {
+        expect($e->getMessage())->toBe('fail');
+    }
+
+    expect(Capsule::connection()->transactionLevel())->toBe(0);
+    expect(getTransactionItemValue())->toBe('new');
+});
