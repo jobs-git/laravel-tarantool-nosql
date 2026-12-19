@@ -46,14 +46,20 @@ jobs:
       - name: Install dependencies
         run: composer update --${{ matrix.dependency-version }} --no-interaction --no-progress --prefer-dist
 
+      - name: Show resolved Tarantool dependencies
+        run: composer show | grep -E 'tarantool/client|rybakit/msgpack' || true
+
       - name: Start Tarantool
         run: |
+          test -f .github/tarantool/init.lua
           docker run -d --name tarantool \
             -p 3311:3301 \
             -w /tmp \
             -v "$PWD/.github/tarantool/init.lua:/opt/tarantool/init.lua:ro" \
-            --entrypoint tarantool \
-            tarantool/tarantool:3.1.0 /opt/tarantool/init.lua
+            --entrypoint env \
+            tarantool/tarantool:3.1.0 \
+            -u TT_INSTANCE_NAME -u TT_APP_NAME \
+            tarantool /opt/tarantool/init.lua
           for i in $(seq 1 30); do
             if docker logs tarantool 2>&1 | grep -q 'tarantool ready'; then
               exit 0

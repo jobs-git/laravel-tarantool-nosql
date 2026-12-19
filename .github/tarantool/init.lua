@@ -9,6 +9,6 @@ if not box.schema.user.exists('testuser') then
     box.schema.user.create('testuser', { password = 'testpassword' })
 end
 
-pcall(box.schema.user.grant, 'testuser', 'super')
+box.schema.user.grant('testuser', 'super', nil, nil, { if_not_exists = true })
 
-print('tarantool ready')
+require('log').info('tarantool ready')
