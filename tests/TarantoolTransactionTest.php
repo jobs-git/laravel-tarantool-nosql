@@ -6,6 +6,9 @@ use Illuminate\Database\Capsule\Manager as Capsule;
 use Tarantool\Nosql\Eloquent\Model;
 use Tarantool\Nosql\Schema\Blueprint;
 use Tarantool\Nosql\Schema\Schema;
+use Illuminate\Container\Container;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Facade;
 
 class TransactionItem extends Model
 {
@@ -173,4 +176,52 @@ test('transaction closure rolls back on error', function () {
     }
 
     expect(getTransactionItemValue())->toBe('old');
+});
+
+test('DB::transaction forwards to the default connection', function () {
+    $origApp = Facade::getFacadeApplication();
+
+    $capsule = new Capsule;
+    $capsule->getDatabaseManager()->extend('tarantool', fn () => Capsule::connection());
+    $capsule->addConnection(['driver' => 'tarantool', 'database' => 'app'], 'tarantool');
+    $capsule->getDatabaseManager()->setDefaultConnection('tarantool');
+
+    $container = new Container;
+    $container->instance('db', $capsule->getDatabaseManager());
+    Facade::setFacadeApplication($container);
+    Facade::clearResolvedInstances();
+
+    try {
+        // DB::transaction() has no connection name, so it must land
+        // on the same default connection Capsule::connection() returns.
+        expect(DB::connection())->toBe(Capsule::connection());
+
+        $result = DB::transaction(function () {
+            TransactionItem::where(['id' => 1])->update(['value' => 'new']);
+
+            expect(Capsule::connection()->transactionLevel())->toBe(1);
+
+            return 'ok';
+        });
+
+        expect($result)->toBe('ok');
+        expect(Capsule::connection()->transactionLevel())->toBe(0);
+        expect(getTransactionItemValue())->toBe('new');
+
+        try {
+            DB::transaction(function () {
+                TransactionItem::where(['id' => 1])->update(['value' => 'rolled-back']);
+
+                throw new \RuntimeException('fail');
+            });
+        } catch (\RuntimeException $e) {
+            expect($e->getMessage())->toBe('fail');
+        }
+
+        expect(Capsule::connection()->transactionLevel())->toBe(0);
+        expect(getTransactionItemValue())->toBe('new');
+    } finally {
+        Facade::clearResolvedInstances();
+        Facade::setFacadeApplication($origApp);
+    }
 });
