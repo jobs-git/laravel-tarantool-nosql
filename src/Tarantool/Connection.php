@@ -14,6 +14,7 @@ use Tarantool\Nosql\Support\DecimalExtension;
 use Tarantool\Nosql\Concerns\ChecksLevel;
 use Tarantool\Nosql\Support\StreamPacker;
 use Tarantool\Nosql\Support\TransactionRequest;
+use Tarantool\Nosql\Support\UuidExtension;
 
 class Connection extends BaseConnection
 {
@@ -37,7 +38,7 @@ class Connection extends BaseConnection
         $uri = "tcp://" . ($config['host'] ?? '127.0.0.1') . ":" . ($config['port'] ?? 3301);
 
         $this->streamPacker = new StreamPacker(
-            PurePacker::fromExtensions(new DateTimeExtension(), new DecimalExtension())
+            PurePacker::fromExtensions(new DateTimeExtension(), new DecimalExtension(), new UuidExtension())
         );
 
         $this->client = Client::fromOptions([

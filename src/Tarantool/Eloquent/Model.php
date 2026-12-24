@@ -9,7 +9,6 @@ use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Support\Facades\DB;
 use Tarantool\Nosql\Connection;
 use Tarantool\Nosql\Query\Builder;
-use Tarantool\Nosql\ReadOnlyRecord;
 use Tarantool\Nosql\Relations\BelongsTo;
 use Tarantool\Nosql\Relations\BelongsToMany;
 use Tarantool\Nosql\Relations\HasMany;
@@ -22,6 +21,7 @@ use Tarantool\Nosql\Relations\MorphTo;
 use Throwable;
 use Carbon\Carbon;
 use Carbon\CarbonInterface;
+use Tarantool\Nosql\Support\Uuid;
 
 abstract class Model extends BaseModel
 {
@@ -633,6 +633,29 @@ abstract class Model extends BaseModel
         return parent::getAttributeValue($key);
     }
 
+    // FIXED: uuid is a Tarantool cast, not a Laravel class cast. Without
+    // this, Laravel isClassCastable() treats 'uuid' as an unknown cast and
+    // throws InvalidCastException($this->getModel(), ...), and the strict
+    // __call above intercepts getModel before that exception is even built.
+    // That is why every uuid-cast attribute access failed with getModel,
+    // while decimal/datetime passed: those are Laravel primitive casts.
+    protected function isClassCastable($key)
+    {
+        $casts = $this->getCasts();
+        if (isset($casts[$key])) {
+            $c = trim((string) $casts[$key]);
+            $pos = strpos($c, ':');
+            if ($pos !== false) {
+                $c = substr($c, 0, $pos);
+            }
+            if (strtolower($c) === 'uuid') {
+                return false;
+            }
+        }
+
+        return parent::isClassCastable($key);
+    }
+
     public function castAttribute($key, $value)
     {
         $casts = $this->getCasts();
@@ -644,6 +667,26 @@ abstract class Model extends BaseModel
                 $c = substr($c, 0, $pos);
             }
             $castType = strtolower($c);
+        }
+
+        // FIXED: uuid reads as string always, never as Support\Uuid object.
+        // Builder already converts native uuid to string on Tarantool read,
+        // this covers hydrate() and any raw Uuid object reaching the model,
+        // and normalizes uppercase string input to canonical lowercase.
+        if ($castType === 'uuid') {
+            if ($value === null) {
+                return null;
+            }
+            if ($value instanceof Uuid) {
+                return (string) $value;
+            }
+            if (is_string($value)) {
+                return (string) new Uuid($value);
+            }
+
+            throw new \InvalidArgumentException(
+                "Field '{$key}' with uuid cast expects uuid, got " . get_debug_type($value) . '.'
+            );
         }
 
         // FIXED: string cast wins over datetime inference. A DateTime raw

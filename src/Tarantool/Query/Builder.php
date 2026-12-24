@@ -7,6 +7,7 @@ use Tarantool\Client\Schema\Operations;
 use Tarantool\Nosql\Connection;
 use Tarantool\Nosql\ReadOnlyRecord;
 use Tarantool\Nosql\Support\Decimal;
+use Tarantool\Nosql\Support\Uuid;
 use Tarantool\Nosql\Concerns\ChecksLevel;
 
 /**
@@ -310,6 +311,10 @@ class Builder
     {
         return $this->getCastType($column) === 'string';
     }
+    protected function isUuidCast(string $column): bool
+    {
+        return $this->getCastType($column) === 'uuid';
+    }
 
     // FIX: the duplicate isDecimalObject() declaration was removed. Only this one remains.
     protected function isDecimalObject(mixed $value): bool
@@ -403,6 +408,26 @@ class Builder
         $castParam = $cast !== null && str_contains($cast, ':') ? explode(':', $cast, 2)[1] : null;
 
         if ($cast !== null) {
+            // Uuid: send a Support\Uuid so the msgpack extension packs it as native uuid.
+            if ($castBase === 'uuid') {
+                if ($value instanceof Uuid) {
+                    return $value;
+                }
+                if (is_string($value)) {
+                    try {
+                        return new Uuid($value);
+                    } catch (\InvalidArgumentException $e) {
+                        throw new \InvalidArgumentException(
+                            "Tarantool uuid cast for [{$column}] got invalid uuid [{$value}].",
+                            0,
+                            $e
+                        );
+                    }
+                }
+                throw new \InvalidArgumentException(
+                    "Tarantool uuid cast for [{$column}] got unsupported type " . get_debug_type($value) . '.'
+                );
+            }
             // Decimal: send a Support\Decimal so the msgpack extension packs it as a real decimal.
             if ($castBase === 'decimal') {
                 $str = $this->decimalToString($value);
@@ -525,6 +550,11 @@ class Builder
             return \DateTimeImmutable::createFromInterface($value);
         }
 
+        // Support\Uuid passes through untouched so Tarantool receives a native uuid.
+        if ($value instanceof Uuid) {
+            return $value;
+        }
+
         // Support\Decimal passes through untouched so Tarantool receives a decimal.
         if ($value instanceof Decimal) {
             return $value;
@@ -566,6 +596,28 @@ class Builder
     {
         if ($value === null) {
             return null;
+        }
+
+        // Uuid on read must be string, never an object the caller has to import.
+        if ($value instanceof Uuid) {
+            return (string) $value;
+        }
+
+        if ($this->isUuidCast($column)) {
+            if (is_string($value)) {
+                try {
+                    return (string) new Uuid($value);
+                } catch (\InvalidArgumentException $e) {
+                    throw new \InvalidArgumentException(
+                        "Field '{$column}' with uuid cast got invalid uuid [{$value}].",
+                        0,
+                        $e
+                    );
+                }
+            }
+            throw new \InvalidArgumentException(
+                "Field '{$column}' with uuid cast expects uuid, got " . get_debug_type($value) . '.'
+            );
         }
 
         // Decimal on read must be string, never an object the caller has to import.
@@ -1274,7 +1326,9 @@ class Builder
             );
         }
 
-        $_pk = (int) $_pk;
+        $_pk = $this->isUuidCast($this->primaryKey)
+            ? $this->normalizeValueForWrite($this->primaryKey, $_pk)
+            : (int) $_pk;
 
         $space = $this->connection->getTarantoolClient()->getSpace($this->table);
 
@@ -1406,7 +1460,9 @@ class Builder
             );
         }
 
-        $_pk = (int) $_pk;
+        $_pk = $this->isUuidCast($this->primaryKey)
+            ? $this->normalizeValueForWrite($this->primaryKey, $_pk)
+            : (int) $_pk;
 
         $space = $this->connection->getTarantoolClient()->getSpace($this->table);
 

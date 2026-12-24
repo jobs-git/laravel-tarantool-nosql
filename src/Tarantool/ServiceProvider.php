@@ -11,6 +11,7 @@ use Tarantool\Nosql\Support\ModelResolver;
 use Tarantool\Nosql\Validation\DatabasePresenceVerifier;
 use Tarantool\Nosql\Models\PersonalAccessToken;
 use Tarantool\Nosql\Concerns\ChecksLevel;
+use Tarantool\Nosql\Migrations\Repository;
 
 class ServiceProvider extends BaseServiceProvider
 {
@@ -127,6 +128,8 @@ class ServiceProvider extends BaseServiceProvider
             return new Connection($config, $name);
         });
 
+        $this->bootMigrationRepository();
+
         if (! $this->shouldSkipLevelAssertion()) {
             $this->assertLevelSupportsConfiguredFeatures();
         }
@@ -160,6 +163,18 @@ class ServiceProvider extends BaseServiceProvider
         }
     }
 
+    protected function bootMigrationRepository(): void
+    {
+        $this->app->extend('migration.repository', function ($repository, $app) {
+            $migrations = $app['config']['database.migrations'];
+            $table = is_array($migrations)
+                ? ($migrations['table'] ?? 'migrations')
+                : ($migrations ?? 'migrations');
+
+            return new Repository($app['db'], $table);
+        });
+    }
+
     protected function bootSanctum(): void
     {
         $guard = $this->resolveAuthGuard();
@@ -176,7 +191,7 @@ class ServiceProvider extends BaseServiceProvider
         }
 
         \Laravel\Sanctum\Sanctum::usePersonalAccessTokenModel(
-            \Tarantool\Nosql\Models\PersonalAccessToken::class
+            PersonalAccessToken::class
         );
 
         \Illuminate\Support\Facades\Auth::viaRequest('sanctum', function ($request) {
@@ -186,7 +201,7 @@ class ServiceProvider extends BaseServiceProvider
                 return null;
             }
 
-            $accessToken = \Tarantool\Nosql\Models\PersonalAccessToken::findToken($token);
+            $accessToken = PersonalAccessToken::findToken($token);
 
             if (! $accessToken) {
                 return null;
@@ -257,6 +272,14 @@ class ServiceProvider extends BaseServiceProvider
             'optimize:clear',
             'list',
             'help',
+            'migrate',
+            'migrate:fresh',
+            'migrate:install',
+            'migrate:refresh',
+            'migrate:reset',
+            'migrate:rollback',
+            'migrate:status',
+            'db:wipe',
         ], true);
     }
 }
