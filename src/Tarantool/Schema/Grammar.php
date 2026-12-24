@@ -139,7 +139,10 @@ class Grammar extends BaseGrammar
                 $parts[] = '{' . ($idx + 1) . ", '{$this->typeFor($col)}'}";
             }
 
-            $hasSequence = $primaryCols->contains(fn ($c) => $c->get('autoIncrement') || $c->get('auto_increment') || $c->get('name') === 'id');
+            $hasSequence = $primaryCols->contains(fn ($c) =>
+                ($c->get('autoIncrement') || $c->get('auto_increment') || $c->get('name') === 'id')
+                && $this->typeFor($c) === 'unsigned'
+            );
 
             $lua[] = "if box.space['{$space}'].index.primary ~= nil then box.space['{$space}'].index.primary:drop() end";
 

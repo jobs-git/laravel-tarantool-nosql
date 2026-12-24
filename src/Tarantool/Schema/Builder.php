@@ -23,7 +23,7 @@ class Builder extends BaseBuilder
     {
         $blueprint = $this->createBlueprint($table, $callback);
 
-        $blueprint->executeCreation();
+        $blueprint->executeAlteration();
     }
 
     protected function prefixedTable($table): string

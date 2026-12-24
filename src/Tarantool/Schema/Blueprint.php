@@ -702,4 +702,259 @@ class Blueprint extends BaseBlueprint
             app('tarantool.connection.tarantool')->evaluate($lua);
         }
     }
+    public function executeAlteration(): void
+    {
+        $this->syncFromFluent();
+
+        $dropColumns = [];
+        $dropIndexes = [];
+        $renameColumns = [];
+
+        foreach ($this->commands as $command) {
+            if (! $command instanceof Fluent) {
+                continue;
+            }
+
+            if ($command->get('name') === 'dropColumn') {
+                foreach ((array) $command->get('columns') as $column) {
+                    $dropColumns[] = $column;
+                }
+            } elseif (in_array($command->get('name'), ['dropIndex', 'dropUnique'], true)) {
+                $dropIndexes[] = $command->get('index');
+            } elseif ($command->get('name') === 'renameColumn') {
+                $renameColumns[$command->get('from')] = $command->get('to');
+            }
+        }
+
+        $quote = static fn (string $value): string =>
+            "'" . str_replace(['\\', "'"], ['\\\\', "\\'"], $value) . "'";
+
+        $luaList = static fn (array $values): string =>
+            '{' . implode(', ', array_map($quote, $values)) . '}';
+
+        $addEntries = [];
+        foreach ($this->tarantoolColumns as $col) {
+            if (in_array($col['name'], $dropColumns, true)) {
+                continue;
+            }
+
+            $entry = sprintf(
+                "{name = %s, type = %s, is_nullable = %s}",
+                $quote($col['name']),
+                $quote($col['type']),
+                $col['is_nullable'] ? 'true' : 'false'
+            );
+
+            if (array_key_exists('default', $col) && $col['default'] !== null) {
+                $def = $col['default'];
+                $defLua = is_string($def)
+                    ? $quote($def)
+                    : (is_bool($def) ? ($def ? 'true' : 'false') : (string) $def);
+                $entry = rtrim($entry, '}') . ", default = {$defLua}}";
+            }
+
+            $addEntries[] = $entry;
+        }
+
+        $indexDefs = [];
+        foreach ($this->tarantoolIndexes as $idx) {
+            if (array_intersect($idx['fields'], $dropColumns)) {
+                continue;
+            }
+
+            $indexDefs[] = sprintf(
+                "{name = %s, unique = %s, fields = %s}",
+                $quote($idx['name']),
+                $idx['unique'] ? 'true' : 'false',
+                $luaList($idx['fields'])
+            );
+        }
+
+        $renameEntries = [];
+        foreach ($renameColumns as $from => $to) {
+            $renameEntries[] = '[' . $quote($from) . '] = ' . $quote($to);
+        }
+
+        $lua = strtr(<<<'LUA'
+            local space_name = __SPACE__
+            local s = box.space[space_name]
+            if s == nil then
+                error('Space ' .. space_name .. ' does not exist')
+            end
+
+            local add_columns = {__ADD_COLUMNS__}
+            local drop_columns = __DROP_COLUMNS__
+            local drop_indexes = __DROP_INDEXES__
+            local rename_columns = {__RENAME_COLUMNS__}
+            local add_indexes = {__ADD_INDEXES__}
+
+            if next(rename_columns) ~= nil then
+                local f = s:format()
+                local found = {}
+                for _, col in ipairs(f) do
+                    if rename_columns[col.name] ~= nil then
+                        found[col.name] = true
+                        col.name = rename_columns[col.name]
+                    end
+                end
+                for old_name in pairs(rename_columns) do
+                    if not found[old_name] then
+                        error('Column ' .. old_name .. ' does not exist in space ' .. space_name)
+                    end
+                end
+                s:format(f)
+            end
+
+            for _, index_name in ipairs(drop_indexes) do
+                if s.index[index_name] ~= nil then
+                    s.index[index_name]:drop()
+                end
+            end
+
+            if #drop_columns > 0 then
+                local f = s:format()
+                local positions = {}
+                for i, col in ipairs(f) do
+                    positions[col.name] = i
+                end
+
+                local drop_positions = {}
+                for _, column_name in ipairs(drop_columns) do
+                    if positions[column_name] == nil then
+                        error('Column ' .. column_name .. ' does not exist in space ' .. space_name)
+                    end
+                    table.insert(drop_positions, positions[column_name])
+                end
+                table.sort(drop_positions, function(a, b) return a > b end)
+
+                local primary_fields = {}
+                for _, part in ipairs(s.index.primary.parts) do
+                    primary_fields[part.fieldno] = true
+                end
+                for _, position in ipairs(drop_positions) do
+                    if primary_fields[position] then
+                        error('Cannot drop primary key column at field ' .. position .. ' in space ' .. space_name)
+                    end
+                end
+
+                local indexes_to_drop = {}
+                for index_name, idx in pairs(s.index) do
+                    if type(index_name) == 'string' and index_name ~= 'primary' then
+                        for _, part in ipairs(idx.parts) do
+                            for _, position in ipairs(drop_positions) do
+                                if part.fieldno == position then
+                                    indexes_to_drop[index_name] = true
+                                end
+                            end
+                        end
+                    end
+                end
+                for index_name in pairs(indexes_to_drop) do
+                    s.index[index_name]:drop()
+                end
+
+                local drop_set = {}
+                for _, position in ipairs(drop_positions) do
+                    drop_set[position] = true
+                end
+
+                local new_format = {}
+                local scalar_format = {}
+                for i, col in ipairs(f) do
+                    if not drop_set[i] then
+                        table.insert(new_format, col)
+                        table.insert(scalar_format, {
+                            name = col.name,
+                            type = 'scalar',
+                            is_nullable = true,
+                        })
+                    end
+                end
+
+                s:format(scalar_format)
+
+                local rows = {}
+                for _, tuple in s:pairs() do
+                    local key = {}
+                    for _, part in ipairs(s.index.primary.parts) do
+                        table.insert(key, tuple[part.fieldno])
+                    end
+                    table.insert(rows, {key = key, length = #tuple})
+                end
+
+                for _, row in ipairs(rows) do
+                    local ops = {}
+                    for _, position in ipairs(drop_positions) do
+                        if position <= row.length then
+                            table.insert(ops, {'#', position, 1})
+                        end
+                    end
+                    if #ops > 0 then
+                        s:update(row.key, ops)
+                    end
+                end
+
+                s:format(new_format)
+            end
+
+            if #add_columns > 0 then
+                local f = s:format()
+                local have = {}
+                for _, col in ipairs(f) do
+                    have[col.name] = true
+                end
+                for _, col in ipairs(add_columns) do
+                    if have[col.name] == nil then
+                        table.insert(f, col)
+                    end
+                end
+                s:format(f)
+            end
+
+            if #add_indexes > 0 then
+                local f = s:format()
+                local positions = {}
+                local types = {}
+                for i, col in ipairs(f) do
+                    positions[col.name] = i
+                    types[col.name] = col.type
+                end
+
+                for _, idx in ipairs(add_indexes) do
+                    if s.index[idx.name] == nil then
+                        local parts = {}
+                        for _, field_name in ipairs(idx.fields) do
+                            if positions[field_name] == nil then
+                                error('Index column ' .. field_name .. ' does not exist in space ' .. space_name)
+                            end
+                            table.insert(parts, {
+                                field = positions[field_name],
+                                type = types[field_name],
+                            })
+                        end
+                        s:create_index(idx.name, {
+                            type = 'TREE',
+                            unique = idx.unique,
+                            parts = parts,
+                            if_not_exists = true,
+                        })
+                    end
+                end
+            end
+        LUA, [
+            '__SPACE__' => $quote($this->spaceName),
+            '__ADD_COLUMNS__' => implode(', ', $addEntries),
+            '__DROP_COLUMNS__' => $luaList($dropColumns),
+            '__DROP_INDEXES__' => $luaList($dropIndexes),
+            '__RENAME_COLUMNS__' => implode(', ', $renameEntries),
+            '__ADD_INDEXES__' => implode(', ', $indexDefs),
+        ]);
+
+        if (method_exists($this->connection, 'evaluateInternal')) {
+            $this->connection->evaluateInternal($lua);
+        } else {
+            app('tarantool.connection.tarantool')->evaluate($lua);
+        }
+    }
+
 }
