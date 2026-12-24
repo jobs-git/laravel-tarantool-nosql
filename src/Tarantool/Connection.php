@@ -374,7 +374,12 @@ class Connection extends BaseConnection
             $this->fireConnectionEvent($event);
         }
     }
+    public function spacePrefix(): string
+    {
+        $database = $this->getConfig('database') ?? '';
 
+        return $database ? "{$database}_" : '';
+    }
 }
 
 class BufferedTarantoolClient
@@ -408,6 +413,7 @@ class BufferedTarantoolClient
 
         return $this->real->$method(...$args);
     }
+
 }
 
 class BufferedTarantoolSpace

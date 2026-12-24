@@ -91,4 +91,56 @@ class Builder extends BaseBuilder
 
         return (bool) $result;
     }
+    public function dropAllTables(): void
+    {
+        $this->connection->evaluateInternal(<<<'LUA'
+            local prefix = ...
+
+            local function inScope(name)
+                if type(name) ~= 'string' then
+                    return false
+                end
+                if prefix == '' then
+                    return name:sub(1, 1) ~= '_'
+                end
+                return name:sub(1, #prefix) == prefix
+            end
+
+            local names = {}
+            for _, tuple in box.space._space:pairs() do
+                local name = tuple[3]
+                if inScope(name) then
+                    table.insert(names, name)
+                end
+            end
+
+            for _, name in ipairs(names) do
+                if box.space[name] then
+                    box.space[name]:drop()
+                end
+            end
+
+            local sequences = {}
+            for _, tuple in box.space._sequence:pairs() do
+                local name = tuple[3]
+                if inScope(name) then
+                    table.insert(sequences, name)
+                end
+            end
+
+            for _, name in ipairs(sequences) do
+                if box.sequence[name] then
+                    box.sequence[name]:drop()
+                end
+            end
+        LUA, [$this->connection->spacePrefix()]);
+    }
+
+    public function dropAllViews(): void
+    {
+    }
+
+    public function dropAllTypes(): void
+    {
+    }
 }

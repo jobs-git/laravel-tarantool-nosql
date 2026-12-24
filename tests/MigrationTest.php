@@ -10,14 +10,22 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Facade;
 use Tarantool\Nosql\Connection;
 use Tarantool\Nosql\Migrations\Repository;
+use Tarantool\Nosql\Schema\Blueprint;
 
-// Why three cases:
+// Why four cases:
 // 1. Repository is created, pending migrations run once, second run is
 //    empty. Proves up(), log insert, batch, and pending detection.
 // 2. Repository reads return the right order. Proves getRan, getLast,
 //    getMigrationBatches, and getMigrations do not chain orderBy().
 // 3. Rollback step and reset run down() and delete log rows. Proves
 //    the reverse path, not only migrate.
+// 4. Wipe drops every space under this connection's database prefix
+//    like migrate:fresh, including an orphan space no migration owns
+//    and the repository itself, while a sentinel space under another
+//    prefix survives. Then migrations run again from empty. Proves
+//    dropAllTables, dropAllViews, and dropAllTypes are implemented
+//    on the schema builder, not inherited from Laravel's base builder
+//    which throws, and that wipe is bounded by the prefix, not global.
 
 function makeMigrationConnection(): Connection
 {
@@ -32,13 +40,26 @@ function migrationTestNames(): array
     ];
 }
 
+// Same server, same credentials, different database prefix. Spaces
+// created through this builder land under other_ instead of app_.
+function otherPrefixSchema(Connection $connection)
+{
+    $config = $connection->getConfig();
+    $config['database'] = 'other';
+
+    return (new Connection($config, 'other'))->getSchemaBuilder();
+}
+
 function cleanupMigrationTestSpaces(Connection $connection): void
 {
     $schema = $connection->getSchemaBuilder();
 
+    $schema->dropIfExists('migration_test_orphan');
     $schema->dropIfExists('migration_test_tags');
     $schema->dropIfExists('migration_test_items');
     $schema->dropIfExists('test_migrations');
+
+    otherPrefixSchema($connection)->dropIfExists('migration_test_sentinel');
 }
 
 function bindMigrationTestContainer(Connection $connection): array
@@ -265,4 +286,67 @@ it('rolls back one step and resets the rest', function () {
     expect($schema->hasTable('migration_test_items'))->toBeFalse();
     expect($this->repository->getRan())->toBe([]);
     expect($this->repository->repositoryExists())->toBeTrue();
+});
+
+it('wipes only this prefix like migrate:fresh, including orphans', function () {
+    [$items, $tags] = migrationTestNames();
+    $schema = $this->migrationConnection->getSchemaBuilder();
+    $otherSchema = otherPrefixSchema($this->migrationConnection);
+
+    $this->repository->createRepository();
+    $this->migrator->run([$this->migrationPath]);
+
+    // Orphan: inside this prefix, but no migration owns it.
+    // Rollback/reset would never drop it. Only wipe removes it.
+    $schema->create('migration_test_orphan', function (Blueprint $table) {
+        $table->id();
+        $table->string('name');
+    });
+
+    // Sentinel: same logical name shape, other prefix. Wipe on
+    // this connection must not touch it.
+    $otherSchema->create('migration_test_sentinel', function (Blueprint $table) {
+        $table->id();
+        $table->string('name');
+    });
+
+    expect($schema->hasTable('migration_test_items'))->toBeTrue();
+    expect($schema->hasTable('migration_test_tags'))->toBeTrue();
+    expect($schema->hasTable('migration_test_orphan'))->toBeTrue();
+    expect($schema->hasTable('test_migrations'))->toBeTrue();
+    expect($otherSchema->hasTable('migration_test_sentinel'))->toBeTrue();
+
+    // Same order WipeCommand uses with --drop-views --drop-types.
+    // Before the override existed, dropAllTables threw LogicException
+    // from Illuminate\Database\Schema\Builder here.
+    $schema->dropAllViews();
+    $schema->dropAllTypes();
+    $schema->dropAllTables();
+
+    expect($schema->hasTable('migration_test_items'))->toBeFalse();
+    expect($schema->hasTable('migration_test_tags'))->toBeFalse();
+    expect($schema->hasTable('migration_test_orphan'))->toBeFalse();
+    expect($schema->hasTable('test_migrations'))->toBeFalse();
+    expect($this->repository->repositoryExists())->toBeFalse();
+
+    // Prefix scoping proof: other_ space survived app_ wipe.
+    expect($otherSchema->hasTable('migration_test_sentinel'))->toBeTrue();
+
+    // Fresh half of migrate:fresh: run again from empty. Batch
+    // restarts at 1 and id() sequences left behind by the wipe
+    // must not block recreating the spaces.
+    $this->repository->createRepository();
+
+    $ran = $this->migrator->run([$this->migrationPath]);
+
+    expect($ran)->toBe([
+        $this->migrationPath . '/' . $items . '.php',
+        $this->migrationPath . '/' . $tags . '.php',
+    ]);
+    expect($schema->hasTable('migration_test_items'))->toBeTrue();
+    expect($schema->hasTable('migration_test_tags'))->toBeTrue();
+    expect($schema->hasTable('migration_test_orphan'))->toBeFalse();
+    expect($otherSchema->hasTable('migration_test_sentinel'))->toBeTrue();
+    expect($this->repository->getRan())->toBe([$items, $tags]);
+    expect($this->repository->getLastBatchNumber())->toEqual(1);
 });
