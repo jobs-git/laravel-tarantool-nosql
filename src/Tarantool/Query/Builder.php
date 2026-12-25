@@ -842,7 +842,7 @@ class Builder
     {
         if (func_num_args() !== 1) {
             throw new \InvalidArgumentException(
-                "Tarantool strict standard enforced: update() takes exactly one associative array of changes, " .
+                "Tarantool strict standard enforced: where() takes exactly one associative array of conditions, " .
                 "e.g. where(['id' => \$id])->update(['status' => 'active']). Got " . func_num_args() . " arguments."
             );
         }
@@ -900,6 +900,11 @@ class Builder
     public function whereIn(string $column, array $values)
     {
         return $this->where([$column => array_values($values)]);
+    }
+
+    public function whereNull(string $column)
+    {
+        return $this->where([$column => null]);
     }
 
     /**
@@ -1119,7 +1124,78 @@ class Builder
         // FIX: get() always returns a Collection, even for 1 row.
         return collect($models);
     }
+    public function count(): int
+    {
+        $this->ensureSchema();
 
+        if ($this->procedure !== null) {
+            throw new \RuntimeException(
+                'Tarantool strict standard enforced: count() after call() is not supported. ' .
+                'Use get()->count().'
+            );
+        }
+
+        if (! $this->whereCalled || $this->wheres === []) {
+            throw new \RuntimeException(
+                'Tarantool strict standard enforced: Unbounded count is blocked. ' .
+                'Use where([...])->count() with one indexed column.'
+            );
+        }
+
+        if (count($this->wheres) !== 1) {
+            throw new \RuntimeException(
+                'Tarantool strict standard enforced: Multiple where conditions are not supported for count, only one indexed where() condition. ' .
+                'Got ' . count($this->wheres) . ' conditions.'
+            );
+        }
+
+        $column = $this->unqualifiedColumn((string) array_key_first($this->wheres));
+
+        if (! in_array($column, $this->schema, true)) {
+            throw new \RuntimeException(
+                "Tarantool strict standard enforced: count() column [{$column}] is not declared in \$schema."
+            );
+        }
+
+        $cond = $this->wheres[array_key_first($this->wheres)];
+        $operator = $cond['operator'];
+        $value = $cond['value'];
+
+        $iterator = match ($operator) {
+            '=' => 'EQ',
+            '>' => 'GT',
+            '>=' => 'GE',
+            '<' => 'LT',
+            '<=' => 'LE',
+            default => throw new \RuntimeException(
+                "Tarantool strict standard enforced: count() operator [{$operator}] is not supported."
+            ),
+        };
+
+        if (is_array($value) && $operator !== '=') {
+            throw new \RuntimeException(
+                "Tarantool strict standard enforced: Array value for where() must be a list of IDs with '=' operator."
+            );
+        }
+
+        $indexName = ($column === $this->primaryKey) ? 'primary' : $column;
+        $values = is_array($value) ? array_values($value) : [$value];
+        $total = 0;
+
+        foreach ($values as $item) {
+            $normalized = $this->normalizeValueForWrite($column, $item);
+
+            $result = $this->connection->evaluateInternal(<<<'LUA'
+local space_name, index_name, value, iterator = ...
+local key = {value == nil and box.NULL or value}
+return box.space[space_name].index[index_name]:count(key, iterator)
+LUA, [$this->table, $indexName, $normalized, $iterator]);
+
+            $total += is_array($result) ? (int) ($result[0] ?? 0) : (int) $result;
+        }
+
+        return $total;
+    }
     public function pluck(string $column, ?string $key = null): \Illuminate\Support\Collection
     {
         $rows = $this->get();

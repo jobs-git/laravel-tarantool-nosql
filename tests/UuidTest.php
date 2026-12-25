@@ -51,6 +51,22 @@ class UuidPrimaryTestModel extends Model
     protected $guarded = [];
 }
 
+class UuidAlterTestModel extends Model
+{
+    protected $table = 'test_uuid_alter';
+    protected $primaryKey = 'id';
+    public $incrementing = false;
+    public $timestamps = false;
+    public array $schema = ['id', 'name', 'user_uuid', 'service_uuid'];
+    protected $casts = [
+        'id' => 'integer',
+        'name' => 'string',
+        'user_uuid' => 'uuid',
+        'service_uuid' => 'uuid',
+    ];
+    protected $guarded = [];
+}
+
 beforeEach(function () {
     Schema::dropIfExists('test_uuids');
     Schema::create('test_uuids', function (Blueprint $table) {
@@ -289,4 +305,54 @@ test('uuid primary key create where update delete all work with string', functio
     UuidPrimaryTestModel::where(['id' => $uuid])->delete();
 
     expect(UuidPrimaryTestModel::where(['id' => $uuid])->first())->toBeNull();
+});
+
+test('schema table nullable uuid index and unique accept multiple nulls', function () {
+    Schema::dropIfExists('test_uuid_alter');
+
+    Schema::create('test_uuid_alter', function (Blueprint $table) {
+        $table->id();
+        $table->string('name');
+    });
+
+    Schema::table('test_uuid_alter', function (Blueprint $table) {
+        $table->uuid('user_uuid')->nullable()->unique();
+        $table->uuid('service_uuid')->nullable()->index();
+    });
+
+    $uuid = '11111111-1111-4111-8111-111111111111';
+
+    UuidAlterTestModel::create([
+        'id' => 1,
+        'name' => 'a',
+        'user_uuid' => null,
+        'service_uuid' => null,
+    ]);
+
+    UuidAlterTestModel::create([
+        'id' => 2,
+        'name' => 'b',
+        'user_uuid' => null,
+        'service_uuid' => null,
+    ]);
+
+    UuidAlterTestModel::create([
+        'id' => 3,
+        'name' => 'c',
+        'user_uuid' => $uuid,
+        'service_uuid' => $uuid,
+    ]);
+
+    expect(UuidAlterTestModel::whereNull('user_uuid')->count())->toBe(2);
+    expect(UuidAlterTestModel::whereNull('service_uuid')->count())->toBe(2);
+    expect(UuidAlterTestModel::where(['user_uuid' => $uuid])->count())->toBe(1);
+
+    expect(fn () => UuidAlterTestModel::create([
+        'id' => 4,
+        'name' => 'd',
+        'user_uuid' => $uuid,
+        'service_uuid' => null,
+    ]))->toThrow(\Exception::class);
+
+    Schema::dropIfExists('test_uuid_alter');
 });

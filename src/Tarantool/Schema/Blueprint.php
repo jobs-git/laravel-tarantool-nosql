@@ -915,9 +915,11 @@ class Blueprint extends BaseBlueprint
                 local f = s:format()
                 local positions = {}
                 local types = {}
+                local nullables = {}
                 for i, col in ipairs(f) do
                     positions[col.name] = i
                     types[col.name] = col.type
+                    nullables[col.name] = col.is_nullable or false
                 end
 
                 for _, idx in ipairs(add_indexes) do
@@ -930,6 +932,7 @@ class Blueprint extends BaseBlueprint
                             table.insert(parts, {
                                 field = positions[field_name],
                                 type = types[field_name],
+                                is_nullable = nullables[field_name] or false,
                             })
                         end
                         s:create_index(idx.name, {
